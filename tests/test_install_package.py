@@ -28,6 +28,7 @@ EXPORT_IGNORED_PREFIXES = (
     ".context/",
     ".claude/",
     ".superpowers/",
+    ".agents/",
 )
 EXPORT_IGNORED_FILES = {
     "CLAUDE.md",
