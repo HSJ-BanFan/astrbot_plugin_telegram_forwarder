@@ -1490,10 +1490,12 @@ select:focus {
 
 .toast {
   position: fixed;
-  right: 22px;
-  bottom: 22px;
-  z-index: 90;
-  max-width: min(420px, calc(100vw - 44px));
+  top: calc(14px + env(safe-area-inset-top));
+  left: 298px;
+  z-index: 60;
+  width: min(480px, calc(100vw - 332px));
+  visibility: hidden;
+  pointer-events: none;
   padding: 12px 14px;
   border-radius: 10px;
   color: var(--ink);
@@ -1502,15 +1504,29 @@ select:focus {
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
   box-shadow: var(--shadow);
-  opacity: 0;
-  transform: translateY(12px);
-  pointer-events: none;
-  transition: opacity 0.18s ease, transform 0.18s ease;
+  overflow-wrap: anywhere;
 }
 
 .toast.show {
-  opacity: 1;
-  transform: translateY(0);
+  visibility: visible;
+}
+
+@media (max-width: 960px) {
+  .toast {
+    left: 72px;
+    width: calc(100vw - 86px);
+  }
+}
+
+.config-dirty-indicator {
+  display: inline-block;
+  margin-top: 8px;
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.config-dirty-indicator[hidden] {
+  display: none;
 }
 
 .status-badge {

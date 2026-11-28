@@ -301,7 +301,7 @@ export function renderQQTargetSelector({ root, manualInput, inheritLabel = "未�
     manualInput.value = joinList(next);
     root.dataset.manualQQTarget = "";
     renderQQTargetSelector({ root, manualInput, inheritLabel, compact });
-    manualInput.dispatchEvent(new Event("change"));
+    if (changed) manualInput.dispatchEvent(new Event("change", { bubbles: true }));
     showToast(changed ? "手写 QQ 目标已添加。" : "该 QQ 目标已存在。");
   };
   if (manualQQInput) {
@@ -332,7 +332,7 @@ export function renderQQTargetSelector({ root, manualInput, inheritLabel = "未�
       manualInput.value = joinList(next);
       renderQQTargetSelector({ root, manualInput, inheritLabel, compact });
       // trigger change event to notify potential listeners
-      const event = new Event('change');
+      const event = new Event('change', { bubbles: true });
       manualInput.dispatchEvent(event);
     });
   });
@@ -346,7 +346,7 @@ export function renderQQTargetSelector({ root, manualInput, inheritLabel = "未�
       );
       renderQQTargetSelector({ root, manualInput, inheritLabel, compact });
       // trigger change event to notify potential listeners
-      const event = new Event('change');
+      const event = new Event('change', { bubbles: true });
       manualInput.dispatchEvent(event);
     });
   });
@@ -484,7 +484,7 @@ export function renderTGChannelSelector({ root, manualInput, compact = false }) 
       manualInput.value = button.dataset.tgChannel || "";
       renderTGChannelSelector({ root, manualInput, compact });
       // trigger change event to notify potential listeners
-      const event = new Event('change');
+      const event = new Event('change', { bubbles: true });
       manualInput.dispatchEvent(event);
     });
   });
@@ -493,7 +493,7 @@ export function renderTGChannelSelector({ root, manualInput, compact = false }) 
     button.addEventListener("click", () => {
       manualInput.value = "";
       renderTGChannelSelector({ root, manualInput, compact });
-      const event = new Event('change');
+      const event = new Event('change', { bubbles: true });
       manualInput.dispatchEvent(event);
     });
   });

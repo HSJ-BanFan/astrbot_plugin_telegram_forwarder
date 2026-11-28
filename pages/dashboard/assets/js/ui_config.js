@@ -307,7 +307,7 @@ export function renderForwardConfig() {
 
 export function renderRawConfig() {
   if (els.rawConfigInput) {
-    els.rawConfigInput.value = JSON.stringify(store.state.config || {}, null, 2);
+    els.rawConfigInput.value = store.state.rawConfigDraft ?? JSON.stringify(store.state.config || {}, null, 2);
   }
 }
 

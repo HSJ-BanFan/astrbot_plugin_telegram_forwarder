@@ -174,6 +174,13 @@ function renderParameters(rule) {
     </div>`;
 }
 
+export function refreshMergeSourceChannels() {
+  const datalist = document.getElementById('mergeSourceChannels');
+  if (!datalist) return;
+  const channels = (store.state.config?.source_channels || []).map(channel => channel.channel_username).filter(Boolean);
+  datalist.innerHTML = [...new Set(channels)].map(channel => `<option value="${escapeHtml(channel)}"></option>`).join('');
+}
+
 export function renderMergeRules() {
   if (!els.mergeRuleList) return;
   const rules = rulesList().map(normalizeMergeRule);
@@ -189,8 +196,7 @@ export function renderMergeRules() {
     els.expandMergeRulesBtn.textContent = allExpanded ? '全部收起' : '全部展开';
     els.expandMergeRulesBtn.disabled = !visible.length;
   }
-  const sourceChannels = (store.state.config.source_channels || []).map(channel => channel.channel_username).filter(Boolean);
-  els.mergeRuleList.innerHTML = `<datalist id="mergeSourceChannels">${sourceChannels.map(channel => `<option value="${escapeHtml(channel)}"></option>`).join('')}</datalist>` +
+  els.mergeRuleList.innerHTML = '<datalist id="mergeSourceChannels"></datalist>' +
     (visible.length ? visible.map(({ rule, index }) => {
       const key = ruleKey(index);
       const collapsed = !store.state.expandedMergeRules.has(key);
@@ -231,6 +237,7 @@ export function renderMergeRules() {
         </article>`;
     }).join('') : `<div class="merge-empty"><strong>${query ? '没有匹配的规则' : '还没有合并规则'}</strong><p>${query ? '换个名称、频道或关键词试试。' : '选择一个频道，配置消息如何组成一组。'}</p>${query ? '<button class="btn btn-soft" type="button" data-clear-merge-search>清空搜索</button>' : '<button class="btn btn-primary" type="button" data-add-first-merge>新增第一条规则</button>'}</div>`);
 
+  refreshMergeSourceChannels();
   els.mergeRuleList.querySelectorAll('[data-toggle-merge]').forEach(button => button.addEventListener('click', () => {
     const index = Number(button.dataset.toggleMerge);
     const key = ruleKey(index);

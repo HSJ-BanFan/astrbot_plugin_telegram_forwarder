@@ -70,12 +70,14 @@
           <div>
             <p class="eyebrow">Forwarder Control Plane</p>
             <h1 id="sectionTitle">运行总览</h1>
+            <span class="config-dirty-indicator" id="configDirtyIndicator" role="status" hidden>有未保存更改</span>
           </div>
           <div class="topbar-actions">
             <button class="btn btn-soft" id="refreshBtn" type="button">刷新</button>
             <button class="btn btn-primary" id="saveBtn" type="button">保存</button>
           </div>
         </header>
+        <div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
 
         <section class="section active" id="section-overview">
           <div class="overview-layout">
@@ -468,7 +470,6 @@
       </main>
     </div>
 
-    <div class="toast" id="toast"></div>
     <script src="/api/plugin/page/bridge-sdk.js"></script>
     <script src="./assets/app.js?v=__ASSET_VERSION__" type="module" defer></script>
   </body>

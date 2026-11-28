@@ -4,6 +4,42 @@ import { safeStorageSet } from './utils.js';
 
 export const els = {};
 
+export function renderConfigDirtyIndicator() {
+  if (els.configDirtyIndicator) {
+    els.configDirtyIndicator.hidden = !store.state.configDirty && store.state.rawConfigDraft === null;
+  }
+}
+
+export function markConfigDirty() {
+  store.updateState({ configDirty: true, configRevision: store.state.configRevision + 1 });
+  renderConfigDirtyIndicator();
+}
+
+export function captureDraftRevisions() {
+  return { configRevision: store.state.configRevision, rawConfigRevision: store.state.rawConfigRevision };
+}
+
+export function markConfigSaved({ raw = false, ...revisions } = captureDraftRevisions()) {
+  store.updateState({
+    ...(store.state.configRevision === revisions.configRevision ? { configDirty: false } : {}),
+    ...(raw && store.state.rawConfigRevision === revisions.rawConfigRevision ? { rawConfigDraft: null } : {}),
+  });
+  renderConfigDirtyIndicator();
+}
+
+export function applySavedConfig(config, revisions, { raw = false } = {}) {
+  markConfigSaved({ ...revisions, raw });
+  applyLoadedConfig(config);
+}
+
+function applyLoadedConfig(config) {
+  if (store.state.configDirty) {
+    collectCurrentForms({ validate: false });
+  } else {
+    store.updateState({ config });
+  }
+}
+
 export function showToast(message) {
   if (els.toast) {
     els.toast.textContent = message;
@@ -44,7 +80,6 @@ function applyDashboardPayload(dashboardPayload) {
   const tgChannels = dashboardPayload.tgChannels || {};
   store.updateState({
     status: dashboardPayload.status || {},
-    config: dashboardPayload.config || {},
     qqGroups: Array.isArray(qqGroups.groups) ? qqGroups.groups : [],
     qqGroupsAvailable: Boolean(qqGroups.available),
     qqGroupsManualRequired: Boolean(qqGroups.manual_required),
@@ -118,7 +153,7 @@ export async function loadTGChannels({ force = false } = {}) {
   }
 }
 
-export async function loadAll({ force = false } = {}) {
+export async function loadAll({ force = false } = {}, discardRevisions = null) {
   if (isDashboardPage()) {
     const dashboardPayload = await apiRequest(
       "/api/dashboard",
@@ -126,6 +161,8 @@ export async function loadAll({ force = false } = {}) {
       force ? { force: 1 } : null,
       force ? 130000 : 45000
     );
+    if (discardRevisions) markConfigSaved({ ...discardRevisions, raw: true });
+    applyLoadedConfig(dashboardPayload.config || {});
     applyDashboardPayload(dashboardPayload);
     syncRuntimeStatusRefresh();
     if (renderAllCallback) renderAllCallback();
@@ -138,10 +175,9 @@ export async function loadAll({ force = false } = {}) {
     loadQQGroups({ force }),
     loadTGChannels({ force }),
   ]);
-  store.updateState({
-    status: status,
-    config: configData.config,
-  });
+  if (discardRevisions) markConfigSaved({ ...discardRevisions, raw: true });
+  applyLoadedConfig(configData.config);
+  store.updateState({ status });
   syncRuntimeStatusRefresh();
   if (renderAllCallback) renderAllCallback();
 }
@@ -224,8 +260,10 @@ export function renderCurrentConfig() {
 
 export async function saveConfig({ quiet = false } = {}) {
   collectCurrentForms({ validate: true });
-  const result = await apiRequest("/api/config", "POST", { config: store.state.config });
-  store.updateState({ config: result.config });
+  const revisions = captureDraftRevisions();
+  const submitted = JSON.parse(JSON.stringify(store.state.config));
+  const result = await apiRequest("/api/config", "POST", { config: submitted });
+  applySavedConfig(result.config, revisions);
   const newToken = result.config?.web_config?.token;
   if (newToken) {
     store.updateState({ token: newToken });
