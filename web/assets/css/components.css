@@ -1489,9 +1489,13 @@ select:focus {
 }
 
 .toast {
-  display: none;
-  max-width: 100%;
-  margin-bottom: 18px;
+  position: fixed;
+  top: calc(14px + env(safe-area-inset-top));
+  left: 298px;
+  z-index: 60;
+  width: min(480px, calc(100vw - 332px));
+  visibility: hidden;
+  pointer-events: none;
   padding: 12px 14px;
   border-radius: 10px;
   color: var(--ink);
@@ -1504,7 +1508,14 @@ select:focus {
 }
 
 .toast.show {
-  display: block;
+  visibility: visible;
+}
+
+@media (max-width: 960px) {
+  .toast {
+    left: 72px;
+    width: calc(100vw - 86px);
+  }
 }
 
 .config-dirty-indicator {

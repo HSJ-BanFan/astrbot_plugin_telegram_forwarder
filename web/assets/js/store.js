@@ -5,6 +5,8 @@ export const store = {
     token: safeStorageGet("telegram_forwarder_token"),
     config: null,
     configDirty: false,
+    configRevision: 0,
+    rawConfigRevision: 0,
     rawConfigDraft: null,
     status: null,
     section: "overview",

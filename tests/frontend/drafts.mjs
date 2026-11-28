@@ -45,11 +45,12 @@ beforeEach(() => {
   elements.clear();
   events.clear();
   store.listeners = [];
-  Object.assign(store.state, { config: { source_channels: [], merge_rules: [] }, section: 'channels', configDirty: false, rawConfigDraft: null });
+  Object.assign(store.state, { config: { source_channels: [], merge_rules: [] }, section: 'channels', configDirty: false, configRevision: 0, rawConfigRevision: 0, rawConfigDraft: null });
   for (const key of Object.keys(context.els)) delete context.els[key];
   context.els.configDirtyIndicator = { hidden: true };
   context.els.rawConfigInput = { value: '' };
   context.setCollectFormsCallback(collectForms);
+  context.setRenderAllCallback(app.renderAll);
 });
 
 test('collecting navigation drafts retains empty and partial channel cards', () => {
@@ -154,3 +155,191 @@ test('saving forms does not discard a separately edited JSON draft', async () =>
   assert.equal(context.els.rawConfigInput.value, '{ "still editing": ');
   assert.equal(context.els.configDirtyIndicator.hidden, false);
 });
+
+function deferredSave() {
+  let resolve;
+  let submitted;
+  const pending = new Promise(done => { resolve = done; });
+  globalThis.fetch = async (url, options = {}) => {
+    if (options.method === 'POST') {
+      submitted = JSON.parse(options.body).config;
+      return pending;
+    }
+    return response({ config: submitted, status: {}, qqGroups: {}, tgChannels: {} });
+  };
+  return {
+    get submitted() { return submitted; },
+    finish(ok) { resolve(response(ok ? { config: submitted } : {}, ok)); },
+  };
+}
+
+function response(data, ok = true) {
+  return { status: ok ? 200 : 500, ok, json: async () => ok ? { data } : { message: 'synthetic failure' } };
+}
+
+for (const raw of [false, true]) {
+  for (const ok of [false, true]) {
+    test(`${raw ? 'JSON' : 'form'} ${ok ? 'successful' : 'failed'} pending save preserves newer form DOM and raw text`, async () => {
+      bindDraftEvents();
+      channels = [channelCard(0, 'submitted')];
+      context.markConfigDirty();
+      const input = context.els.rawConfigInput;
+      input.value = '{"source_channels":[{"channel_username":"submitted"}],"merge_rules":[]}';
+      events.get('input')({ target: input });
+      const request = deferredSave();
+      const save = raw ? saveRawConfig() : context.saveConfig();
+      assert.equal(request.submitted.source_channels[0].channel_username, 'submitted');
+      const newerCard = channelCard(0, 'newer', '23');
+      channels = [newerCard, channelCard(1, '', '27')];
+      context.markConfigDirty();
+      input.value = '{ "newer unfinished": ';
+      events.get('input')({ target: input });
+      // A redraw would detach these cards, even if their collected values survived.
+      context.els.channelList = { set innerHTML(_) { channels = []; }, querySelectorAll() { return []; } };
+      request.finish(ok);
+      if (ok) await save;
+      else await assert.rejects(save, /synthetic failure/);
+      await context.loadAll();
+      assert.equal(channels[0], newerCard);
+      collectForms({ validate: false });
+      assert.deepEqual(store.state.config.source_channels.map(c => [c.channel_username, c.msg_limit]), [['newer', 23], ['', 27]]);
+      assert.equal(input.value, '{ "newer unfinished": ');
+      assert.equal(store.state.rawConfigDraft, input.value);
+      assert.equal(store.state.configDirty, true);
+      assert.equal(context.els.configDirtyIndicator.hidden, false);
+      assert.equal(request.submitted.source_channels[0].channel_username, 'submitted');
+    });
+  }
+}
+
+test('withAction refresh preserves an edit made after POST succeeds while GET is pending', async () => {
+  channels = [channelCard(0, 'submitted')];
+  context.markConfigDirty();
+  let finishRefresh;
+  const pending = new Promise(resolve => { finishRefresh = resolve; });
+  let refreshing;
+  const started = new Promise(resolve => { refreshing = resolve; });
+  globalThis.fetch = async (url, options = {}) => {
+    if (options.method === 'POST') return response({ config: { source_channels: [], merge_rules: [] } });
+    if (url.endsWith('/api/config')) { refreshing(); return pending; }
+    return response({});
+  };
+  const action = context.withAction(() => context.saveConfig(), 'Saved');
+  await started;
+  channels = [channelCard(0, 'during-refresh')];
+  context.markConfigDirty();
+  finishRefresh(response({ config: { source_channels: [], merge_rules: [] } }));
+  await action;
+  assert.equal(store.state.config.source_channels[0].channel_username, 'during-refresh');
+  assert.equal(store.state.configDirty, true);
+});
+
+test('explicit save omits empty cards while navigation keeps them', async () => {
+  channels = [channelCard(0, ''), channelCard(1, 'valid')];
+  const request = deferredSave();
+  const save = context.saveConfig();
+  assert.deepEqual(request.submitted.source_channels.map(c => c.channel_username), ['valid']);
+  request.finish(true);
+  await save;
+  assert.equal(context.els.configDirtyIndicator.hidden, true);
+});
+
+test('raw-only edits during a JSON save survive a full render and refresh', async () => {
+  bindDraftEvents();
+  const input = context.els.rawConfigInput;
+  input.value = '{"source_channels":[],"merge_rules":[]}';
+  events.get('input')({ target: input });
+  const request = deferredSave();
+  const save = saveRawConfig();
+  input.value = '{ "later": ';
+  events.get('input')({ target: input });
+  request.finish(true);
+  await save;
+  await context.loadAll();
+  assert.equal(input.value, '{ "later": ');
+  assert.equal(context.els.configDirtyIndicator.hidden, false);
+});
+
+test('actual QQ/TG selector handlers bubble mutations to document dirty tracking', async () => {
+  const { renderQQTargetSelector, renderTGChannelSelector } = await import(root + '/js/ui_selector.js');
+  bindDraftEvents();
+  class Input extends EventTarget {
+    value = '';
+    closest() { return { id: 'section-targets' }; }
+    matches() { return false; }
+    dispatchEvent(event) {
+      super.dispatchEvent(event);
+      if (event.bubbles) events.get(event.type)?.({ target: this });
+      return true;
+    }
+  }
+  function selectorRoot() {
+    const controls = new Map();
+    const manual = { value: '12345', addEventListener() {} };
+    return {
+      dataset: {},
+      set innerHTML(html) {
+        controls.clear();
+        for (const match of html.matchAll(/(data-(?:qq-group|remove-target|add-manual-qq-target|tg-channel|clear-tg-target))(?:="([^"]*)")?/g)) {
+          const key = match[1].slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+          controls.set(`[${match[1]}]`, { dataset: { [key]: match[2] }, addEventListener(type, fn) { this[type] = fn; } });
+        }
+      },
+      querySelector(selector) { return selector === '[data-manual-qq-target]' ? manual : controls.get(selector) || null; },
+      querySelectorAll(selector) { return controls.has(selector) ? [controls.get(selector)] : []; },
+    };
+  }
+  store.state.qqGroups = [{ group_id: '67890', group_name: 'Synthetic' }];
+  store.state.tgChannels = [{ channel_ref: 'synthetic', title: 'Synthetic' }];
+  const input = new Input();
+  const qq = selectorRoot();
+  const tg = selectorRoot();
+  for (const [render, selector, ui] of [
+    [renderQQTargetSelector, '[data-qq-group]', qq],
+    [renderQQTargetSelector, '[data-remove-target]', qq],
+    [renderQQTargetSelector, '[data-add-manual-qq-target]', qq],
+    [renderTGChannelSelector, '[data-tg-channel]', tg],
+    [renderTGChannelSelector, '[data-clear-tg-target]', tg],
+  ]) {
+    store.state.configDirty = false;
+    render({ root: ui, manualInput: input });
+    const button = ui.querySelector(selector);
+    assert.ok(button, selector);
+    button.click();
+    assert.equal(store.state.configDirty, true, selector);
+    assert.equal(context.els.configDirtyIndicator.hidden, false, selector);
+  }
+});
+
+for (const importConfig of [false, true]) {
+  for (const newer of [false, true]) {
+    test(`${importConfig ? 'import' : 'explicit refresh'} discards prior drafts but preserves ${newer ? 'newer pending' : 'no new'} edits`, async () => {
+      bindDraftEvents();
+      channels = [channelCard(0, 'old')];
+      context.markConfigDirty();
+      context.els.rawConfigInput.value = '{ old';
+      events.get('input')({ target: context.els.rawConfigInput });
+      const revisions = context.captureDraftRevisions();
+      let finish;
+      const pending = new Promise(resolve => { finish = resolve; });
+      const serverConfig = { source_channels: [{ channel_username: 'server' }], merge_rules: [] };
+      globalThis.fetch = async (url, options = {}) => {
+        if (importConfig ? options.method === 'POST' : url.endsWith('/api/config')) return pending;
+        return response({ config: serverConfig });
+      };
+      const action = importConfig ? app.importConfigPayload({ config: serverConfig }) : context.loadAll({ force: true }, revisions);
+      if (newer) {
+        channels = [channelCard(0, 'newer')];
+        context.markConfigDirty();
+        context.els.rawConfigInput.value = '{ newer';
+        events.get('input')({ target: context.els.rawConfigInput });
+      }
+      finish(response({ config: serverConfig }));
+      await action;
+      assert.equal(store.state.configDirty, newer);
+      assert.equal(context.els.configDirtyIndicator.hidden, !newer);
+      assert.equal(store.state.rawConfigDraft, newer ? '{ newer' : null);
+      assert.equal(store.state.config.source_channels[0].channel_username, newer ? 'newer' : 'server');
+    });
+  }
+}

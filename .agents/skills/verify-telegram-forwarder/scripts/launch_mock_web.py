@@ -363,7 +363,7 @@ def make_mock_server(data_root: Path):
         loop.close()
         raise
     server._run_on_loop = lambda coro, timeout=45.0: loop.run_until_complete(coro)
-    from flask import jsonify, request
+    from flask import jsonify, request, send_from_directory, Response
 
     stop = threading.Event()
 
@@ -380,9 +380,44 @@ def make_mock_server(data_root: Path):
         }
         if request.path.startswith("/assets/") and request.method == "GET":
             return None
+        if request.method == "GET" and (
+            request.path.startswith("/__mock__/dashboard/")
+            or request.path == "/api/plugin/page/bridge-sdk.js"
+        ):
+            return None
         if request.path not in allowed or (request.path == "/api/config" and request.method != "GET"):
             return jsonify(ok=False, message="Route disabled in mock-only driver"), 403
         return None
+
+    @server.app.get("/__mock__/dashboard/")
+    def dashboard_html():
+        return send_from_directory(str(ROOT / "pages" / "dashboard"), "index.html")
+
+    @server.app.get("/__mock__/dashboard/assets/<path:filename>")
+    def dashboard_asset(filename):
+        return send_from_directory(str(ROOT / "pages" / "dashboard" / "assets"), filename)
+
+    @server.app.get("/api/plugin/page/bridge-sdk.js")
+    def synthetic_dashboard_bridge():
+        # This adapter exercises generated HTML/assets, not AstrBot's host SDK.
+        script = r"""
+        const mockGet = async path => {
+          const response = await fetch(path, {headers: {'X-Admin-Token': __MOCK_TOKEN__}});
+          return response.json();
+        };
+        window.AstrBotPluginPage = {
+          ready: async () => {},
+          apiGet: async endpoint => {
+            if (endpoint === 'page/dashboard') {
+              const [status, config] = await Promise.all([mockGet('/api/status'), mockGet('/api/config')]);
+              return {ok: true, data: {status: status.data, config: config.data.config, qqGroups: {}, tgChannels: {}}};
+            }
+            return mockGet('/api/' + endpoint.replace(/^page\\//, ''));
+          },
+          apiPost: async () => ({ok: false, message: 'Writes disabled in mock Dashboard bridge'})
+        };
+        """.replace("__MOCK_TOKEN__", json.dumps(MOCK_TOKEN))
+        return Response(script, mimetype="application/javascript")
 
     @server.app.post("/__mock__/send")
     def synthetic_send():
@@ -422,6 +457,12 @@ def web_negative_controls(url: str):
     assert config["proxy_config"]["password"] == "[REDACTED]"
     assert MOCK_AI_KEY.encode() not in body and MOCK_PASSWORD.encode() not in body
     static, html = fetch("/")
+    dashboard, dashboard_html = fetch("/__mock__/dashboard/")
+    dashboard_assets, dashboard_js = fetch("/__mock__/dashboard/assets/app.js")
+    bridge, bridge_js = fetch("/api/plugin/page/bridge-sdk.js")
+    assert dashboard == dashboard_assets == bridge == 200
+    assert b'id="configDirtyIndicator"' in dashboard_html and b'aria-live="polite"' in dashboard_html
+    assert b"captureDraftRevisions" in dashboard_js and b"Writes disabled" in bridge_js
     status, status_body = fetch("/api/status", MOCK_TOKEN)
     disabled, _ = fetch("/api/export/session", MOCK_TOKEN)
     sent, _ = fetch("/__mock__/send", MOCK_TOKEN, "POST")
@@ -435,6 +476,9 @@ def web_negative_controls(url: str):
         "ai_key_redacted": True,
         "proxy_password_redacted": True,
         "static_http": static,
+        "dashboard_static_http": dashboard,
+        "dashboard_assets_http": dashboard_assets,
+        "synthetic_dashboard_bridge_http": bridge,
         "empty_queue_http": status,
         "session_route_disabled_http": disabled,
         "sender_spy_http": sent,
