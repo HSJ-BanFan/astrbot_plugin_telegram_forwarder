@@ -20,3 +20,4 @@ pyrightconfig.example.json export-ignore
 .context/ export-ignore
 .claude/ export-ignore
 .superpowers/ export-ignore
+.agents/ export-ignore
