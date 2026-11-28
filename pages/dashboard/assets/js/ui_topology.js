@@ -1,5 +1,5 @@
 import { store } from './store.js';
-import { els, showToast } from './context.js';
+import { els, showToast, markConfigDirty } from './context.js';
 import { defaultChannel, renderChannels } from './ui_channels.js';
 import {
   renderSelectorChip,
@@ -203,6 +203,8 @@ function addTopologyChannel(ref) {
   const channel = { ...defaultChannel(), channel_username: channelRef };
   store.state.config.source_channels.push(channel);
   store.state.expandedChannels.add(channelKey(channel, store.state.config.source_channels.length - 1));
+  markConfigDirty();
+  renderChannels();
   renderTopologySurfaces();
   showToast("频道已加入转发拓扑，保存后生效。");
 }
@@ -232,6 +234,8 @@ function connectTopologyTarget(channelIndex, target) {
     return;
   }
   channels[channelIndex].target_qq_sessions = [...baseTargets, targetValue];
+  markConfigDirty();
+  renderChannels();
   renderTopologySurfaces();
   showToast("已为频道添加专属 QQ 目标，保存后生效。");
 }
@@ -244,6 +248,7 @@ function removeTopologyChannel(channelIndex) {
   channels.splice(channelIndex, 1);
   store.state.expandedChannels.delete(key);
   delete store.state.channelGroups[key];
+  markConfigDirty();
   renderChannels();
   renderTopologySurfaces();
   showToast("已移除频道节点，保存后生效。");
@@ -266,6 +271,7 @@ function removeTopologyTarget(target) {
     channel.target_qq_sessions = removeTarget(channel.target_qq_sessions || []);
   });
   if (!removed) return;
+  markConfigDirty();
   if (els.targetQQInput) {
     els.targetQQInput.value = joinList(store.state.config.target_qq_session);
   }

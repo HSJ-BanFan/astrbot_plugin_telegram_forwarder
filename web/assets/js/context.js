@@ -4,6 +4,22 @@ import { safeStorageSet } from './utils.js';
 
 export const els = {};
 
+export function renderConfigDirtyIndicator() {
+  if (els.configDirtyIndicator) {
+    els.configDirtyIndicator.hidden = !store.state.configDirty && store.state.rawConfigDraft === null;
+  }
+}
+
+export function markConfigDirty() {
+  store.updateState({ configDirty: true });
+  renderConfigDirtyIndicator();
+}
+
+export function markConfigSaved({ raw = false } = {}) {
+  store.updateState({ configDirty: false, ...(raw ? { rawConfigDraft: null } : {}) });
+  renderConfigDirtyIndicator();
+}
+
 export function showToast(message) {
   if (els.toast) {
     els.toast.textContent = message;
@@ -226,6 +242,7 @@ export async function saveConfig({ quiet = false } = {}) {
   collectCurrentForms({ validate: true });
   const result = await apiRequest("/api/config", "POST", { config: store.state.config });
   store.updateState({ config: result.config });
+  markConfigSaved();
   const newToken = result.config?.web_config?.token;
   if (newToken) {
     store.updateState({ token: newToken });

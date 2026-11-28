@@ -12,12 +12,15 @@ import {
   setCollectFormsCallback,
   setRenderAllCallback,
   bindCardPhysics,
-  renderDashboardLoadError
+  renderDashboardLoadError,
+  markConfigDirty,
+  markConfigSaved,
+  renderConfigDirtyIndicator
 } from './js/context.js';
 import { initLogin, checkToken } from './js/ui_login.js';
 import { initOverview, renderStatus } from './js/ui_overview.js';
 import { initChannels, collectChannels, renderChannels } from './js/ui_channels.js';
-import { initMergeRules, collectMergeRules, renderMergeRules } from './js/ui_merge_rules.js';
+import { initMergeRules, collectMergeRules, renderMergeRules, refreshMergeSourceChannels } from './js/ui_merge_rules.js';
 import { renderQQTargetSelector, renderTGChannelSelector } from './js/ui_selector.js';
 import { renderSidebarStatusCard, renderRootConfig, renderForwardTabs, renderForwardConfig, renderRawConfig, collectRootConfig, collectForwardConfig } from './js/ui_config.js';
 import { animateTopologyInto, renderTargetTopology, renderTopologySurfaces, syncTopologyControls, topologyUiState, TOPOLOGY_FILTERS, setTopologySectionHandler } from './js/ui_topology.js';
@@ -42,6 +45,7 @@ function cacheElements() {
     "refreshBtn",
     "saveBtn",
     "sectionTitle",
+    "configDirtyIndicator",
     "toast",
     "telegramStatus",
     "schedulerStatus",
@@ -126,7 +130,7 @@ function cacheElements() {
 export function collectForms({ validate = false } = {}) {
   collectRootConfig();
   collectForwardConfig();
-  collectChannels({ keepEmpty: false });
+  collectChannels({ keepEmpty: true });
   try {
     collectMergeRules({ validate });
   } catch (error) {
@@ -144,11 +148,12 @@ export function renderAll() {
   renderChannels();
   renderMergeRules();
   renderRawConfig();
+  renderConfigDirtyIndicator();
   updateTopbarActions();
   renderSidebarStatusCard();
 }
 
-async function saveRawConfig() {
+export async function saveRawConfig() {
   if (!els.rawConfigInput) return;
   let parsed;
   try {
@@ -159,6 +164,7 @@ async function saveRawConfig() {
   }
   const result = await apiRequest("/api/config", "POST", { config: parsed });
   store.updateState({ config: result.config });
+  markConfigSaved({ raw: true });
   const newToken = result.config?.web_config?.token;
   if (newToken) {
     store.updateState({ token: newToken });
@@ -217,7 +223,13 @@ async function importConfigFromFile(file) {
 }
 
 export function setSection(section) {
+  if (section !== store.state.section && store.state.config && FORM_SECTIONS.has(store.state.section)) {
+    collectForms({ validate: false });
+  }
   store.updateState({ section });
+  if (section === "merge") refreshMergeSourceChannels();
+  if (section === "targets") renderTopologySurfaces();
+  if (section === "advanced") renderRawConfig();
   document.querySelectorAll(".section").forEach((node) => {
     const isTarget = node.id === `section-${section}`;
     node.classList.toggle("active", isTarget);
@@ -289,6 +301,7 @@ export function closeSidebar() {
 }
 
 function bindMainEvents() {
+  bindDraftEvents();
   if (els.refreshBtn) {
     els.refreshBtn.addEventListener("click", () =>
       withAction(() => loadAll({ force: true }), "已强制刷新缓存。", { refresh: false })
@@ -378,6 +391,28 @@ function bindMainEvents() {
       withAction(() => importConfigFromFile(file), "配置已导入。");
     });
   }
+}
+
+const FORM_SECTIONS = new Set(["channels", "targets", "global", "merge", "web"]);
+
+export function bindDraftEvents() {
+  const onEdit = ({ target }) => {
+    if (target === els.rawConfigInput) {
+      store.updateState({ rawConfigDraft: target.value });
+      renderConfigDirtyIndicator();
+    } else if (FORM_SECTIONS.has(target.closest?.(".section")?.id.replace("section-", "")) &&
+      !target.matches?.('[data-selector-search], [data-manual-qq-target], [data-topology-search-channels], [data-topology-search-groups], [data-topology-manual-qq-target], #mergeRuleSearch, #topologySearchInput')) {
+      markConfigDirty();
+    }
+  };
+  document.addEventListener("input", onEdit);
+  document.addEventListener("change", onEdit);
+  // Capture before card handlers redraw and detach the clicked button.
+  document.addEventListener("click", ({ target }) => {
+    if (target.closest?.('#addChannelBtn, #addMergeRuleBtn, [data-add-first-merge], [data-remove-channel], [data-inherit-qq-targets], [data-remove-merge], [data-move-merge], #resetDefaultQQBtn, #resetTargetChannelBtn')) {
+      markConfigDirty();
+    }
+  }, true);
 }
 
 async function boot() {

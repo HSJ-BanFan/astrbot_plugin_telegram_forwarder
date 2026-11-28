@@ -283,23 +283,18 @@ export function renderStatus() {
   }
 
   if (motionEnabled()) {
-    window.gsap.killTweensOf(".status-dot");
-    window.gsap.to(".status-dot.success", {
-      scale: 1.25,
-      opacity: 0.7,
-      duration: 1.2,
-      repeat: -1,
-      yoyo: true,
-      ease: "power1.inOut"
-    });
-    window.gsap.to(".status-dot.warning", {
-      scale: 1.25,
-      opacity: 0.7,
-      duration: 1.2,
-      repeat: -1,
-      yoyo: true,
-      ease: "power1.inOut"
-    });
+    const dots = document.querySelectorAll(".metric-card .status-dot.success, .metric-card .status-dot.warning");
+    if (dots.length) {
+      window.gsap.killTweensOf(dots);
+      window.gsap.to(dots, {
+        scale: 1.25,
+        opacity: 0.7,
+        duration: 1.2,
+        repeat: -1,
+        yoyo: true,
+        ease: "power1.inOut"
+      });
+    }
   }
 }
 
@@ -339,5 +334,10 @@ export function initOverview() {
   });
 
   // subscribe to store changes to re-render status
-  store.subscribe(renderStatus);
+  let lastStatus = store.state.status;
+  store.subscribe((state) => {
+    if (state.status === lastStatus) return;
+    lastStatus = state.status;
+    renderStatus();
+  });
 }
