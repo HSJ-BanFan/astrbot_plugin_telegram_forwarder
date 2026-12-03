@@ -334,7 +334,7 @@ def main():
     report["owned_data_removed"] = not data_root.exists()
     report["ok"] = report["ok"] and report["owned_data_removed"]
     report["limitations"] = [
-        "Root AGENTS.md remains absent",
+        "Engineering documentation is checked separately by scripts/check_docs.py",
         "Independent review pending",
         "No real AstrBot, Telethon account, QQ, AI service, or production UI acceptance",
     ]

@@ -1,15 +1,17 @@
-# 📖 业务领域模型规范 (Domain Model)
+# 业务领域模型规范
 
 ## 1. 核心业务实体与通用语言 (Ubiquitous Language)
-- **`Forwarder`**: 核心消息转发中枢，负责在 Telegram 与 QQ / Telegram 目标群组/频道之间建立双向管道。
+- **`Forwarder`**: 核心消息转发中枢，读取 Telegram 来源并向 QQ 或 Telegram 目标转发。
 - **`AutoRecall`**: 防举报与消息生命周期防护子系统，负责在消息成功发送后按配置倒计时自动执行撤回。
 - **`RecallRegistry`**: 撤回任务全局注册中心，基于 `asyncio.Task` 队列管理生命周期，支持优雅取消与热重载。
-- **`Sender Protocol`**: 发送器抽象协议层，目前支持 `QQOneBotSender` 与 `TelegramSender`。
+- **`QQSender`**: QQ 发送门面，定义在 `core/senders/qq.py`。
+- **`QQOneBotAdapter`**: OneBot 11 协议适配器，定义在 `core/senders/qq_onebot.py`，由 QQ 发送门面调用。
+- **`TelegramSender`**: Telegram 目标发送器，定义在 `core/senders/telegram.py`。
 
 ## 2. 核心架构不变式 (Invariants)
-1. **零消息泄露**：无论发送失败、撤回超时还是网络异常，必须触发 Fail-Safe 保底机制。
-2. **时钟与超时保护**：所有异步撤回与网络请求必须具备防御性超时（默认不超过 15s），防止协程死锁。
-3. **类型守卫**：全链路采用 Python 3.10+ Strict Type Hints，杜绝未捕获的运行时类型异常。
+1. **撤回任务所有权**：注册表持有任务强引用，关闭时取消并等待未完成任务。当前接口与错误策略见 [ADR-001 补记](../adr/ADR-001-auto-recall-lifecycle.md#4-当前实现补记2026-12-03)。
+2. **超时边界**：请求超时与媒体发送超时按各调用路径配置，不能将 15 秒声明为所有请求的统一上限。
+3. **类型注解**：源码含类型注解，Pyright 示例使用 basic 模式。当前 CI 未运行类型检查，支持下限与实测 Python 版本见 [工程说明](../../CLAUDE.md)。
 
 ## 3. 消息分组用语
 

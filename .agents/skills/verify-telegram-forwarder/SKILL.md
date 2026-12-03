@@ -81,5 +81,5 @@ The `.agents/` directory is excluded too. Runtime files and the 53-character arc
 An install archive is therefore unsuitable for developer verification that needs `tests/` or `scripts/`.
 This mechanism explains a difference between export and checkout contents. It does not dismiss or resolve QA finding `fnd-310fbc9a`.
 
-Root `AGENTS.md` remains missing under the standing prohibition. Do not create it or edit `CLAUDE.md`, nested `CLAUDE.md`, or `bot.json`.
+Read the root `AGENTS.md` for the current engineering entry points before verification.
 Do not describe the repository workflow as fully completed or clean. This skill supplies bounded offline evidence only.

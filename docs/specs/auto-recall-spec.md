@@ -3,7 +3,7 @@
 > **版本**：v1.0 (Frozen)  
 > **生成技能**：`to-spec` (经过 `grill-with-docs` 3 轮 A2A 对抗审查)  
 > **关联 ADR**：[`ADR-001-auto-recall-lifecycle.md`](../adr/ADR-001-auto-recall-lifecycle.md)  
-> **状态**：`frozen` (已全面实现并通过 558 项自动化单测)
+> **状态**：历史冻结方案。下文保留初始契约与当时的验收勾选，不能作为当前接口、配置或测试数量承诺。当前实现见 [ADR-001 的 2026-12-03 补记](../adr/ADR-001-auto-recall-lifecycle.md#4-当前实现补记2026-12-03)。
 
 ---
 
