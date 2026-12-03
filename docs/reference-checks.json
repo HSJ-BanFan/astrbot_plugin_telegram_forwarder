@@ -1,0 +1,52 @@
+{
+  "index": {"document": "AGENTS.md", "section": "## 必读"},
+  "documents": ["CLAUDE.md"],
+  "facts": [
+    {
+      "document": "CLAUDE.md",
+      "pattern": "版本要求 `([^`]+)`",
+      "source": "metadata.yaml",
+      "kind": "metadata",
+      "key": "astrbot_version"
+    },
+    {
+      "document": "CLAUDE.md",
+      "pattern": "`metadata.yaml`[^\\n]*?\\bv([0-9]+\\.[0-9]+\\.[0-9]+)",
+      "source": "metadata.yaml",
+      "kind": "metadata",
+      "key": "version"
+    },
+    {
+      "document": "docs/adr/ADR-001-auto-recall-lifecycle.md",
+      "section": "## 4. 当前实现补记（2026-12-03）",
+      "historical_section": "## 2. 决策方案 (Decision)",
+      "pattern": "`((?:AutoRecall|Recall)[A-Za-z]+)`",
+      "source": "core/recall.py",
+      "kind": "class",
+      "name": "RecallRegistry"
+    },
+    {
+      "document": "docs/adr/ADR-001-auto-recall-lifecycle.md",
+      "section": "## 4. 当前实现补记（2026-12-03）",
+      "historical_section": "## 2. 决策方案 (Decision)",
+      "pattern": "`(log|keep|retry_once)`",
+      "source": "core/recall.py",
+      "kind": "choices",
+      "key": "RecallRegistry._normalize_on_error"
+    },
+    {
+      "document": "docs/agents/domain.md",
+      "pattern": "`(QQ(?:OneBot)?Sender)`",
+      "source": "core/senders/qq.py",
+      "kind": "class",
+      "name": "QQSender"
+    },
+    {
+      "document": "docs/agents/domain.md",
+      "pattern": "`(QQOneBotAdapter)`",
+      "source": "core/senders/qq_onebot.py",
+      "kind": "class",
+      "name": "QQOneBotAdapter"
+    }
+  ]
+}

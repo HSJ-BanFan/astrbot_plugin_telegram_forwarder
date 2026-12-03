@@ -1,152 +1,85 @@
-# CLAUDE.md
+# 工程说明
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+本文件维护当前工程事实。Agent 入口见 [AGENTS.md](AGENTS.md)，领域术语见 [domain.md](docs/agents/domain.md)。
 
-## Agent skills
+## 兼容与版本
 
-### Issue tracker
+- 基于 AstrBot 的 `astrbot.api.star.Star`，版本要求 `>=4.26.0,<5`。兼容事实取自 `metadata.yaml` 的 `astrbot_version`，修改支持下限需要单独的兼容性决策。
+- `metadata.yaml` 声明版本 v0.9.2、作者 HSJ-BanFan&Foolllll，以及 `aiocqhttp` 和 `telegram` 平台。发布版本以元数据为准。
+- README 声明 Python 3.10+ 支持下限。当前 Python CI 验证 3.11 和 3.12，未覆盖 3.10。CI 矩阵不等于支持下限，本说明不调整支持范围。
+- `pyrightconfig.example.json` 是 `typeCheckingMode: basic` 的示例配置。当前 CI 没有 Pyright、其他类型检查或 Ruff 门禁，不能声称全链路严格类型检查已通过。
 
-工单在 GitHub Issues 中跟踪，列名、阶段与协作约定见 `docs/agents/issue-tracker.md`。
+## 模块职责
 
-### Triage labels
+插件监控 Telegram 来源频道或群组，按配置转发到 QQ 或 Telegram 目标。Web 管理控制台由 Flask 提供。
 
-五个分类标签 `needs-triage`、`needs-info`、`ready-for-agent`、`ready-for-human`、`wontfix`，语义见 `docs/agents/triage-labels.md`。
+| 路径 | 职责 |
+| --- | --- |
+| `main.py` | `Main` 插件入口、命令与 Dashboard API 注册 |
+| `core/forwarder.py` | 抓取调度、过滤合并与待发送队列 |
+| `core/client.py` | Telethon 客户端与授权缓存 |
+| `core/recall.py` | 自动撤回任务生命周期，当前接口见 ADR-001 补记 |
+| `core/senders/qq.py` | `QQSender` 门面，调用 OneBot 适配器与媒体、熔断、分发、回退模块 |
+| `core/senders/telegram.py` | Telegram 目标发送与撤回 |
+| `core/filters/` | 消息黑名单、AI 审核与二维码风险过滤 |
+| `core/mergers/` | 消息合并规则与组归属 |
+| `common/` | 持久化、文本与实体解析工具 |
+| `core/web_admin.py` | Web 管理服务与平台列表缓存接口 |
+| `web/` | 手工维护的前端源文件 |
+| `pages/dashboard/` | `scripts/build_frontend.py` 生成的 Dashboard 产物 |
+| `tests/` | 使用合成数据和 mock 的离线测试 |
 
-### Domain docs
+模块细节按改动读取 [core](core/CLAUDE.md)、[senders](core/senders/CLAUDE.md)、[filters](core/filters/CLAUDE.md)、[mergers](core/mergers/CLAUDE.md)、[common](common/CLAUDE.md) 或 [web](web/CLAUDE.md)。这些局部说明的历史数量快照不作为当前验收依据。
 
-单一上下文：领域语言与架构不变式在 `docs/agents/domain.md`，决策记录在 `docs/adr/`，需求在 `docs/specs/`。
+## 开发与 CI 命令
 
-## 变更记录 (Changelog)
+从完整 Git checkout 的仓库根目录运行以下命令。
 
-- **2026-11-11**: 补 `Agent skills` 索引块（指向 `docs/agents/`、`docs/adr/`、`docs/specs/`）。
-- **2026-08-16**: 更新测试策略（补充依赖安装前置；覆盖率描述改为现实口径，约 78%、无强制门禁）。
-- **2026-08-15**: 修正过期内容。新增 `ContentSafetyFilter`（AI 审核 + 二维码风险过滤）到核心组件与过滤引擎；调度改为三 job + 60s grace（含缓存预热门控）；`/tg` 命令 14 条、Web API 25 条；同步模块索引文件数（filters 3 / senders 15 / web 19 / tests 25 / dashboard 20）与测试覆盖清单。
-- **2026-07-04 (补扫)**: 深入补扫 `relogin.py` 重登流程、`_conf_schema.json` 配置字段、`core/downloader.py` 媒体细节与两份 Web 设计 spec；修正 `core/filters` 接口描述偏差（实际为 `filter_messages` / `filter_keywords` / `filter_regex` 黑名单语义，非 `should_keep` / include/exclude）；新增 4 个独立单测（`test_message_filter` / `test_qq_circuit` / `test_qq_file_fallback` / `test_qq_dispatcher`，共 62 条用例），全量 338 passed。
-- **2026-07-04**: 增量补扫。新增 Web 管理界面（`web/` / `core/web_admin.py` / 缓存层）、`scripts/` 构建流水线、`pages/dashboard/` 生成产物识别；补充 `core/mergers/keyword_next` 新合并器；新增 `core/filters/` 与 `core/mergers/` 模块文档；更新模块结构图与索引。
-- **2026-06-08**: 进行了全仓自适应清点，更新了项目结构拓扑，新增了模块级别的 Mermaid 图与索引。
-
-## 项目愿景
-
-开发一个高可靠性的 **AstrBot 插件**，用于监控 Telegram 频道的更新，并将其无缝、稳定地转发至指定的 QQ 群（通过 NapCat/OneBot 11 协议）或其他的 Telegram 频道。在网络波动、会话异常、资源限制下保证消息队列的不丢失与有序发送。
-
-并附带一个独立的 **Web 管理控制台**（自托管 Flask 服务 + 原生前端），支持配置编辑、登录态管理、QQ 群/Telegram 频道选择、运行时控制等。
-
-## 架构总览
-
-- **基于框架**: [AstrBot](https://astrbot.app) (`astrbot.api.star.Star`)，版本要求 `>=4.13.0,<5`
-- **支持平台**: `aiocqhttp`（QQ / NapCat / OneBot 11）、`telegram`
-- **入口**: `main.py` 的 `Main` 插件类
-- **核心组件**:
-  - `Forwarder` (`core/forwarder.py`): 统筹调度，轮询抓取 Telegram 更新并处理发送队列。
-  - `QQSender` (`core/senders/qq.py`): QQ 目标转发的门面，下分 13 个子模块（媒体处理、目标探测、批次分发、失败回退等）。
-  - `TelegramClientWrapper` (`core/client.py`): 持久化的 Telethon 客户端封装（含跨重载的 `sys` 级客户端/授权缓存）。
-  - `ContentSafetyFilter` (`core/filters/content_safety.py`): AI 内容审核 + 二维码风险过滤（`ai_filter_*` / `qr_risk_keywords`，按 `ai_filter_max_calls_per_cycle` 预算限量调用 LLM，含 SSRF 防护的 pinned resolver）。
-  - `PluginCommands` (`core/commands.py`): `/tg` 命令组的命令处理。
-  - `WebAdminServer` (`core/web_admin.py`): 独立 Flask Web 管理服务（默认 `127.0.0.1:8180`）。
-  - `QQGroupCache` / `TGChannelCache`: 带 TTL 的平台列表缓存（供 Web 选择器使用）。
-- **调度**: APScheduler 三 job（`cache_refresh` / `check_updates` / `send_pending_messages`），启动后有 60s grace period，先暖缓存再抓取，避免一启动就和 Web 抢 Telethon。
-
-## 模块结构图
-
-```mermaid
-graph TD
-    A["(根) 电报搬运工插件"] --> B["core"];
-    A --> C["common"];
-    A --> D["web"];
-    A --> E["tests"];
-    A --> F["scripts"];
-
-    B --> B1["senders"];
-    B --> B2["filters"];
-    B --> B3["mergers"];
-
-    click B "./core/CLAUDE.md" "查看 core 模块文档"
-    click B1 "./core/senders/CLAUDE.md" "查看 senders 子模块文档"
-    click B2 "./core/filters/CLAUDE.md" "查看 filters 子模块文档"
-    click B3 "./core/mergers/CLAUDE.md" "查看 mergers 子模块文档"
-    click C "./common/CLAUDE.md" "查看 common 模块文档"
-    click D "./web/CLAUDE.md" "查看 web 前端源文档"
+```console
+python -m pip install -r requirements.txt
+python -m pip install pytest
+python -m compileall core common tests main.py relogin.py
+pytest -q
+python scripts/check_docs.py
 ```
 
-## 模块索引
+[Python CI](.github/workflows/python-ci.yml) 在 Python 3.11 和 3.12 上安装依赖、编译源码并执行 `pytest -q`，另有 Python 3.12 的文档检查 job。文档检查仅使用标准库，无依赖安装。CI 不执行类型检查、Ruff 或覆盖率门禁。测试数量和覆盖率以当次输出为准。
 
-| 模块 | 路径 | 职责说明 | 文件数 | 覆盖率 |
-| --- | --- | --- | --- | --- |
-| 根入口 | `main.py` | `Main` 插件类、Dashboard Web API 路由注册、`/tg` 命令注册 | 2 | 高 |
-| `core/` | 核心业务 | 抓取、指令、队列分发、客户端管理、Web 管理后端、平台缓存 | 8 | 高 |
-| `core/senders/` | 平台发送 | QQ 门面及 13 个子模块（媒体/熔断/分发/回退/日志等），Telegram 直发 | 15 | 高 |
-| `core/filters/` | 过滤引擎 | `MessageFilter` 黑名单过滤 + `ContentSafetyFilter`（AI 审核 / 二维码风险过滤） | 3 | 高 |
-| `core/mergers/` | 合并策略 | `MessageMerger` + `KeywordNextNMerge` | 4 | 高 |
-| `common/` | 通用工具 | `Storage`（原子写）、`text_tools`（频道名规范化/Telethon 实体解析） | 3 | 高 |
-| `web/` | Web 前端源 | 唯一手改前端（HTML/CSS/JS 模块化 + 本地 GSAP），可直接 `127.0.0.1:8180` 服务 | 19 | 高 |
-| `tests/` | 测试套件 | 24 个 test 文件 + 极深 mock 的 `conftest.py` | 25 | 高 |
-| `scripts/` | 构建工具 | `build_frontend.py` 把 `web/` 编译为 `pages/dashboard/` 沙箱产物 | 3 | 高 |
-| `pages/dashboard/` | 生成产物 | **禁止手改**：AstrBot 插件页沙箱，由 `scripts/build_frontend.py` 生成 | 20 | 跳过 |
+前端修改只写入 `web/` 或 `scripts/dashboard_overrides/`，随后运行：
 
-## 运行与开发
-
-```bash
-# 重新登录 / 生成会话
-python relogin.py
-
-# 前端：web/ 是唯一手改源，pages/dashboard/ 是生成产物（禁止手改）
-python scripts/build_frontend.py          # 改完 web/ 或 scripts/dashboard_overrides/ 后重新生成
-python scripts/build_frontend.py --check  # 校验产物同步（pytest 强制此门禁）
-
-# 格式化与检查
-ruff format .
-ruff check --fix .
-
-# 单元测试
-pytest tests/ -v --cov=. --cov-report=term-missing
+```console
+python scripts/build_frontend.py
+python scripts/build_frontend.py --check
 ```
 
-Web 管理界面默认监听 `http://127.0.0.1:8180`（可在 `_conf_schema.json` / 插件配置中改 `web.enabled` / `web.host` / `web.port` / `web.token`）。
+`tests/test_web_frontend_assets.py` 检查生成产物与源文件同步，随全量 pytest 执行。
+需要隔离验证时读取 [离线验证技能](.agents/skills/verify-telegram-forwarder/SKILL.md) 与 [Feature Map](.agents/skills/verify-telegram-forwarder/features/README.md)。合成测试通过不能证明真实 AstrBot 加载、账号登录或线上转发成功。
 
-## 测试策略
+## 文档检查契约
 
-- **测试框架**: `pytest`（`conftest.py` 内置 asyncio 兼容回退，即使无 `pytest-asyncio` 也能跑）
-- **覆盖率**: 无强制门禁；当前全量约 78%（使用 `--cov-report=term-missing`）
-- **前置依赖**: 先 `pip install -r requirements.txt` + `pip install pytest pytest-cov`。`conftest.py` 只 mock `telethon`，`web_admin.py` / `content_safety.py` 会真实 import `socks`(pysocks) / `flask` / `zxing-cpp`，缺失会 ModuleNotFoundError。
-- **Mock 深度**: `conftest.py` 通过 `sys.modules` 直接 mock 掉 `telethon`、AstrBot 内部模块等，避免测试过程中的网络连接与环境依赖
-- **前端门禁**: `tests/test_web_frontend_assets.py` 验证 `pages/dashboard/` 与 `web/` 同步（CI 必过）
-- **覆盖范围**:
-  - QQ 发送链路：`test_qq_sender.py`、`test_qq_log_policy.py`、`test_qq_circuit.py`、`test_qq_dispatcher.py`、`test_qq_file_fallback.py`
-  - 消息过滤：`test_message_filter.py`、`test_content_safety_filter.py`
-  - 抓取调度：`test_forwarder_send_pending.py`
-  - 启动预热门控：`test_main_cache_warm_gate.py`
-  - 持久化：`test_storage_pending_retry.py`
-  - 客户端会话：`test_client_session_schema.py`、`test_relogin.py`
-  - 命令：`test_commands_debug.py`
-  - 合并：`test_keyword_next_merge.py`
-  - 下载：`test_downloader.py`
-  - 平台列表缓存：`test_qq_group_cache.py`、`test_tg_channel_cache.py`
-  - Web 管理后端：`test_web_admin.py`、`test_web_context_with_action.py`
-  - 元数据/默认配置/打包：`test_metadata_compatibility.py`、`test_default_config_examples.py`、`test_install_package.py`
-  - 前端产物同步：`test_web_frontend_assets.py`
+`python scripts/check_docs.py` 只读检查 AGENTS 的必读文件链接、本文的仓库文件引用，以及 [显式登记表](docs/reference-checks.json) 中的元数据和必要类名、撤回策略。检查器读取 Python AST，不导入产品模块，不访问网络，不写入文件。错误包含文件、行号、不一致事实与修复提示。
 
-## 编码规范
+登记表由维护者随说明变更更新，正则捕获当前事实。它不是通用 Markdown 爬虫，不验证任意自然语言陈述、外部 URL 或链接锚点。
+ADR-001 仅校验有日期的当前补记，历史决策正文和初始 spec 保留历史语义。
 
-- **提交信息**: Conventional Commits 风格，类型小写 + 英文主语（如 `fix: ...` / `feat: ...`）；正文可分点写中文说明。
-- **异步模式**: 必须全异步，严禁使用 `requests`，推荐 `aiohttp` 或 `httpx`（详见 `.claude/rules/async-patterns.md`）。
-- **格式化**: `ruff format .` 然后 `ruff check --fix .`，行宽 120，Python 3.12+（详见 `.claude/rules/code-style.md`）。
-- **配置与数据**: 持久化数据存于 `data/plugin_data/astrbot_plugin_telegram_forwarder/`（原子写 `Storage.save()`），以防更新时丢失；严禁放插件自身目录。
-- **长文件分割**: 如 `qq_dispatcher.py` / `qq_targets.py` 均为复杂热点逻辑，避免将一切全压入 `qq.py`。
-- **模块独立性**: 发送节点、合并策略应当支持插拔；新增媒体发送功能优先参考 `core/senders/qq_media.py`。
+审计真实历史 Git 文件导出时使用当前 checkout 的检查器和登记表：
 
-## AI 使用指引
+```console
+python scripts/check_docs.py --root <HISTORICAL_EXPORT> --historical
+```
 
-- **遵循局部覆盖**: 许多复杂设计已有完整 spec（见 `docs/superpowers/specs/`），修改前请查阅相关设计文档。
-- 绝不随意重构 `core/senders/` 下已被细分的模块（合并降级、重试回退、目标熔断逻辑均经过实战调优）。
-- 开发中如果增加新的媒体发送功能，优先参考 `core/senders/qq_media.py` 的路径映射与 `_patch_file_to_dict` 修补。
-- Web 前端改动只在 `web/` 内进行；改完务必 `python scripts/build_frontend.py` 同步到 `pages/dashboard/`，否则 `test_web_frontend_assets.py` 会失败。
-- Web 管理相关设计参考 `docs/superpowers/specs/2026-07-01-web-admin-qq-group-selection-design.md` 与 `docs/superpowers/specs/2026-07-02-frontend-optimization-design.md`。
+该模式跳过历史中尚不存在的 AGENTS 索引，并将 ADR 的校验范围切换为原决策段落。其他引用与事实检查仍执行。历史材料应从 Git 对象导出，`git archive` 因 `export-ignore` 会省略工程文档，不能充当本检查的完整输入。
 
-## 相关文件清单
+## 工程约定
 
-- `main.py` — 插件入口、Web API 路由表（25 条）、`/tg` 命令组（14 条）
-- `relogin.py` — Telegram 重新登录工具
-- `metadata.yaml` — v0.9.0，作者 HSJ-BanFan&Foolllll
-- `requirements.txt` — apscheduler / telethon>=1.42.0,<1.43.0 / pysocks / flask
-- `_conf_schema.json` — WebUI 可编辑配置 schema
-- `README.md` / `CHANGELOG.md`
+- 提交使用 Conventional Commits，例如 `fix: correct recall documentation`。
+- 异步业务路径使用现有 `aiohttp` 接口，避免同步网络请求阻塞事件循环。Flask Web 管理服务有自己的线程边界，按现有实现处理。
+- Ruff 可作本地格式化工具，运行前确认工具已安装。现有 CI 不强制该工具，也不声明 Python 3.12 为支持下限。
+- 运行数据位于 `data/plugin_data/astrbot_plugin_telegram_forwarder/`，持久化沿用 `Storage.save()` 原子写入。
+- 修改发送链路前读取相关模块与测试，新增媒体支持参考 `core/senders/qq_media.py`。生成的 `pages/dashboard/` 由构建脚本维护。
+
+## 设计记录
+
+当前已提交的决策在 [ADR 目录](docs/adr/)。自动撤回读取 [ADR-001 当前实现补记](docs/adr/ADR-001-auto-recall-lifecycle.md#4-当前实现补记2026-12-03)，[初始 spec](docs/specs/auto-recall-spec.md) 是历史方案。
+Web 编辑器初始化读取 [ADR-004](docs/adr/ADR-004-web-editor-bootstrap.md) 和 [Web 模块说明](web/CLAUDE.md)。
+异步与代码风格约定见本文件的工程约定。旧说明中的两份 `.claude/rules/` 文档和两份私人 Web 设计稿未提交，本文件使用上述仓库内说明替代引用。

@@ -15,6 +15,7 @@ scripts/ export-ignore
 .github/ export-ignore
 resources/ export-ignore
 CLAUDE.md export-ignore
+AGENTS.md export-ignore
 **/CLAUDE.md export-ignore
 pyrightconfig.example.json export-ignore
 .context/ export-ignore

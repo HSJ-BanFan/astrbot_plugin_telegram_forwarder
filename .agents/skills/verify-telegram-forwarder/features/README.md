@@ -12,4 +12,4 @@ Each page distinguishes synthetic assertions from behavior that requires real ho
 | Login state machine | [Login states](login-state-machine.md) | Fake wrappers, temporary sessions, and cancellation tests |
 
 Passing syntax checks cannot prove behavior. Passing mocks cannot prove live platform delivery or user UI acceptance.
-Root `AGENTS.md` is still missing. Independent review, real AstrBot loading, real accounts, and production browser UI are outside this workflow.
+Root `AGENTS.md` links the engineering entry points. Independent review, real AstrBot loading, real accounts, and production browser UI are outside this workflow.

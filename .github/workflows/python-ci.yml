@@ -9,6 +9,23 @@ on:
       - main
 
 jobs:
+  docs:
+    name: Documentation references
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+
+      - name: Check documentation references
+        run: python scripts/check_docs.py
+
   test:
     name: Tests (${{ matrix.python-version }})
     runs-on: ubuntu-latest
