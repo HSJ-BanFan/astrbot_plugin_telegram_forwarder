@@ -100,3 +100,4 @@ await assert.rejects(checkBridge('window.AstrBotPluginPage = null;'), /mock host
 await assert.rejects(checkBridge(script, sdk => { sdk.apiGet = () => ({ ok: true, data: {} }); }));
 await assert.rejects(checkBridge(script, sdk => { sdk.apiPost = () => ({ ok: true, data: {} }); }));
 console.log('negative controls rejected invalid syntax, missing SDK, wrong GET data and enabled writes');
+console.log(JSON.stringify({ check: 'served-bridge-adapter', complete: true }));

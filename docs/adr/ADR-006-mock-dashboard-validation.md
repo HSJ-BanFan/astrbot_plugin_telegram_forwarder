@@ -13,9 +13,16 @@ check SDK installation, awaited ready, adapter selection, normalized endpoints,
 read paths, aggregation, and rejection of writes without HTTP requests.
 
 Use the same Node network/subprocess preload as the full runner. The launcher
-permits only its two exact scheduled Node commands with its isolated environment;
+permits only its two exact scheduled Node commands, binding executable identity,
+arguments, working directory, and isolated environment;
 other processes remain blocked. Preserve failing controls for invalid syntax,
 missing SDK, wrong paths, and enabled writes. No product adapter changes are needed.
+
+The original dynamic-import entry point could exit zero while SDK readiness remained
+unresolved. Run the import as an awaited ES module and require the final structured
+completion receipt emitted after every adapter assertion and negative control.
+Exit zero alone is insufficient. Pending ready, explicit child failure, silent
+zero exit, and executable replacement are additional failing controls.
 
 This supplies synthetic adapter evidence. Browser rendering, real AstrBot host SDK
 acceptance, accounts, platform delivery, and external business services remain

@@ -49,6 +49,10 @@ The mock self-test parses the bridge JavaScript returned by HTTP with `node --ch
 It imports an unmodified copy of the generated Dashboard API adapter, requires the mock SDK and awaited `ready()`,
 and checks endpoint normalization, status/config/login paths, dashboard aggregation, and rejection of writes without HTTP.
 Invalid syntax, a missing SDK, a wrong request path, and enabled writes must fail the same gate.
+The adapter runs through an awaited ES-module entry point and must emit its final completion receipt after all assertions.
+Pending ready, explicit child failure, or a zero-exit child without that receipt must fail.
+The launcher's exact Node allowance binds executable identity, arguments, working directory, and environment;
+its self-test includes real blocked-attempt controls for executable replacement and altered arguments, directory, or environment.
 Both the full runner and standalone mock self-test require Node; these adapter checks do not establish browser rendering or real host acceptance.
 Commit or stage packaging changes before pytest. The existing package tests prefer the index. The runner's separate archive check uses HEAD.
 

@@ -29,6 +29,7 @@ MOCK_TOKEN = "sa04-mock-only-token"
 MOCK_AI_KEY = "synthetic-ai-key-never-valid"
 MOCK_PASSWORD = "synthetic-proxy-password-never-valid"
 SCRIPTS = Path(__file__).resolve().parent
+DASHBOARD_COMPLETION = {"check": "served-bridge-adapter", "complete": True}
 
 
 def external_directory(value: str) -> Path:
@@ -458,8 +459,39 @@ def prepare_dashboard_checks(data_root: Path, env: dict[str, str]):
     )
     return [
         ("served-bridge-syntax", [node, "--check", env["MOCK_BRIDGE_SCRIPT"]]),
-        ("served-bridge-adapter", [node, "-e", "import(process.argv[1])", (SCRIPTS / "dashboard_bridge.mjs").as_uri()]),
+        ("served-bridge-adapter", [node, "-e", "await import(process.argv[1])", "--input-type=module", (SCRIPTS / "dashboard_bridge.mjs").as_uri()]),
     ]
+
+
+def validate_dashboard_result(label, result):
+    if result.returncode:
+        raise AssertionError(f"{label} failed (exit {result.returncode}): {redact(result.stdout + result.stderr)}")
+    if label == "served-bridge-adapter":
+        try:
+            completion = json.loads(result.stdout.splitlines()[-1])
+        except (IndexError, json.JSONDecodeError):
+            completion = None
+        if completion != DASHBOARD_COMPLETION:
+            raise AssertionError("served-bridge-adapter did not complete its assertions")
+
+
+def dashboard_process_negative_controls(commands, env):
+    checks = {}
+    command = commands[0][1]
+    for label, changes in (
+        ("executable_override", {"executable": sys.executable}),
+        ("wrong_args", {"args": [sys.executable, "-c", "raise SystemExit(99)"]}),
+        ("wrong_cwd", {"cwd": ROOT.parent}),
+        ("wrong_env", {"env": {**env, "SYNTHETIC_NEGATIVE_CONTROL": "1"}}),
+    ):
+        options = {"args": command, "cwd": ROOT, "env": env, **changes}
+        try:
+            subprocess.run(**options, capture_output=True, text=True, timeout=5, check=False)
+        except NetworkBlocked:
+            checks[label] = True
+        else:
+            raise AssertionError(f"dashboard process guard did not block {label}")
+    return checks
 
 
 def web_negative_controls(url: str, data_root: Path, commands, env):
@@ -513,9 +545,11 @@ def web_negative_controls(url: str, data_root: Path, commands, env):
             encoding="utf-8", errors="replace", timeout=30, check=False,
         )
         print(f"{label}: exit {result.returncode}\n{redact(result.stdout + result.stderr)}", flush=True)
-        if result.returncode:
-            raise AssertionError(f"{label} failed (exit {result.returncode}): {redact(result.stdout + result.stderr)}")
-        dashboard_checks.append({"check": label, "exit_code": result.returncode})
+        validate_dashboard_result(label, result)
+        dashboard_checks.append({
+            "check": label, "exit_code": result.returncode,
+            "completion_verified": label == "served-bridge-adapter",
+        })
     return {
         "missing_token_http": missing,
         "wrong_token_http": wrong,
@@ -561,7 +595,10 @@ def main():
         allowed = {tuple(command) for _, command in commands}
 
         def dashboard_policy(executable, command, cwd, child_env):
-            return not isinstance(command, str) and tuple(command) in allowed and cwd == ROOT and child_env == env
+            return (
+                not isinstance(command, str) and tuple(command) in allowed
+                and executable == command[0] and cwd == ROOT and child_env == env
+            )
 
         os.environ.clear()
         os.environ.update(env)
@@ -571,6 +608,8 @@ def main():
         http_server = loop = thread = None
         try:
             report["network_controls"] = guard.negative_controls()
+            if args.self_test:
+                report["dashboard_process_controls"] = dashboard_process_negative_controls(commands, env)
             server, loop, spy, stop = make_mock_server(data_root)
             http_server = server._make_server(
                 "127.0.0.1",

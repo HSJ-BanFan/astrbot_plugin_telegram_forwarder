@@ -14,6 +14,8 @@ It also parses the HTTP-served mock bridge and executes the generated API adapte
 `tests/test_mock_dashboard_bridge.py` exercises the real bridge route generator with a passing control and failing
 syntax, missing-SDK, wrong-path, and write-enabled controls. The adapter check requires mock SDK installation,
 awaited ready, legacy and page endpoint normalization, exact read paths, dashboard aggregation, and write rejection.
+Pending ready, explicit child failure, and silent zero-exit controls verify that an incomplete adapter cannot pass.
+The launcher checks a final structured completion receipt and rejects executable substitution through its guarded process policy.
 
 Mock HTTP does not establish rendered UI, browser token persistence, production WebAdmin, or Dashboard bridge/iframe acceptance.
 Node browser stubs establish the bounded synthetic adapter assertions only, not real AstrBot host SDK behavior.
