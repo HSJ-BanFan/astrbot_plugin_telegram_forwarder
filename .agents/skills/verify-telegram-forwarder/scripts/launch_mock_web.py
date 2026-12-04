@@ -459,7 +459,7 @@ def prepare_dashboard_checks(data_root: Path, env: dict[str, str]):
     )
     return [
         ("served-bridge-syntax", [node, "--check", env["MOCK_BRIDGE_SCRIPT"]]),
-        ("served-bridge-adapter", [node, "-e", "await import(process.argv[1])", "--input-type=module", (SCRIPTS / "dashboard_bridge.mjs").as_uri()]),
+        ("served-bridge-adapter", [node, "-e", "await import(process.argv[1])", "--input-type=module", "--experimental-vm-modules", (SCRIPTS / "dashboard_bridge.mjs").as_uri()]),
     ]
 
 

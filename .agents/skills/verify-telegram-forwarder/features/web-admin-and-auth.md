@@ -16,6 +16,9 @@ syntax, missing-SDK, wrong-path, and write-enabled controls. The adapter check r
 awaited ready, legacy and page endpoint normalization, exact read paths, dashboard aggregation, and write rejection.
 Pending ready, explicit child failure, and silent zero-exit controls verify that an incomplete adapter cannot pass.
 The launcher checks a final structured completion receipt and rejects executable substitution through its guarded process policy.
+The trusted checker retains the assertions and receipt outside a VM context for the three generated browser modules.
+The fixture has browser stubs and an explicit relative-dependency linker; it has no Node process or host-console output.
+Forged receipt plus process exit and unsupported Node imports fail; actual checker-entry zero/nonzero exits remain negative controls.
 
 Mock HTTP does not establish rendered UI, browser token persistence, production WebAdmin, or Dashboard bridge/iframe acceptance.
 Node browser stubs establish the bounded synthetic adapter assertions only, not real AstrBot host SDK behavior.

@@ -24,6 +24,19 @@ completion receipt emitted after every adapter assertion and negative control.
 Exit zero alone is insufficient. Pending ready, explicit child failure, silent
 zero exit, and executable replacement are additional failing controls.
 
+A browser adapter imported in the checker's Node realm could print the exact
+receipt and exit zero before any path assertions. Keep the assertions and receipt
+in the trusted outer checker, and execute the unmodified generated `api.js`,
+`store.js`, and `utils.js` with `vm.SourceTextModule` in a browser-stub context.
+Link only their two relative dependencies; expose no Node process or host-console
+output to those modules. A forged-receipt/exit fixture and Node import must fail.
+Retain separate checker-entry controls proving zero exit without completion and
+receipt output followed by nonzero exit are both rejected.
+
+This requires Node's `--experimental-vm-modules` flag. The finite context models
+these known synthetic browser modules; it is not a general hostile-code sandbox
+and does not replace or weaken the existing Python/Node network guards.
+
 This supplies synthetic adapter evidence. Browser rendering, real AstrBot host SDK
 acceptance, accounts, platform delivery, and external business services remain
 outside the offline gate.

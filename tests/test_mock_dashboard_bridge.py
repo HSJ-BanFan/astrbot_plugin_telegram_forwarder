@@ -38,7 +38,7 @@ def generated_bridge(launcher):
 
 @pytest.mark.parametrize("control", [
     "valid", "syntax", "missing-sdk", "wrong-route", "write-enabled",
-    "pending-ready", "child-failure", "silent-child",
+    "pending-ready", "child-failure", "silent-child", "forged-child", "node-import",
 ])
 def test_dynamic_bridge_gate(control, tmp_path):
     launcher = load_launcher()
@@ -61,12 +61,15 @@ def test_dynamic_bridge_gate(control, tmp_path):
         changed = script.replace("ready: async () => {}", "ready: async () => new Promise(() => {})")
         assert changed != script
         script = changed
-    if control in {"child-failure", "silent-child"}:
+    if control in {"child-failure", "silent-child", "forged-child", "node-import"}:
+        child_source = {
+            "child-failure": '\nconsole.log(JSON.stringify({check: "served-bridge-adapter", complete: true})); throw new Error("synthetic child failure");\n',
+            "silent-child": "\nprocess.exit(0);\n",
+            "forged-child": '\nconsole.log(JSON.stringify({check: "served-bridge-adapter", complete: true})); process.exit(0);\n',
+            "node-import": '\nimport "node:process";\n',
+        }
         with Path(env["MOCK_DASHBOARD_API"]).open("a", encoding="utf-8") as output:
-            output.write(
-                '\nconsole.log(JSON.stringify({check: "served-bridge-adapter", complete: true})); throw new Error("synthetic child failure");\n'
-                if control == "child-failure" else "\nprocess.exit(0);\n"
-            )
+            output.write(child_source[control])
     Path(env["MOCK_BRIDGE_SCRIPT"]).write_text(script, encoding="utf-8")
     Path(env["MOCK_BRIDGE_RESPONSES"]).write_text(json.dumps({
         "/api/status": {"ok": True, "data": {"queue": {"total": 0}}},
@@ -97,15 +100,38 @@ def test_dynamic_bridge_gate(control, tmp_path):
             "write-enabled": "Missing expected rejection",
             "pending-ready": "served-bridge-adapter failed",
             "child-failure": "synthetic child failure",
-            "silent-child": "did not complete its assertions",
+            "silent-child": "process is not defined",
+            "forged-child": "process is not defined",
+            "node-import": "unsupported adapter import: node:process",
         }
         assert expected[control] in output + "\n".join(errors)
-        if control == "silent-child":
-            assert all(result.returncode == 0 for result in results)
+        if control == "forged-child":
+            assert not results[1].stdout
         if control == "pending-ready":
             assert results[0].returncode == 0
             assert results[1].returncode != 0
             assert not results[1].stdout
+
+
+@pytest.mark.parametrize("exit_code", [0, 7])
+def test_checker_entry_exit_cannot_claim_completion(exit_code, tmp_path):
+    launcher = load_launcher()
+    env = dict(os.environ)
+    commands = launcher.prepare_dashboard_checks(tmp_path, env)
+    label, command = commands[1]
+    command = list(command)
+    command[2] = (
+        "process.exit(0)" if exit_code == 0
+        else 'console.log(JSON.stringify({check: "served-bridge-adapter", complete: true})); process.exit(7)'
+    )
+    result = subprocess.run(
+        command, env=env, capture_output=True, text=True,
+        encoding="utf-8", timeout=30, check=False,
+    )
+    assert result.returncode == exit_code
+    message = "did not complete its assertions" if exit_code == 0 else "failed \\(exit 7\\)"
+    with pytest.raises(AssertionError, match=message):
+        launcher.validate_dashboard_result(label, result)
 
 
 def test_dashboard_process_policy_binds_executable(tmp_path):

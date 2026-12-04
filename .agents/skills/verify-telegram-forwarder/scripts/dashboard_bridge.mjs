@@ -52,12 +52,30 @@ async function checkBridge(source, mutate = () => {}) {
     };
   }
 
-  globalThis.window = browser;
-  // The standalone fallback must fail even if it tries an otherwise allowed path.
-  globalThis.fetch = () => { throw new Error('adapter used standalone fetch'); };
+  // The fixture runs browser modules; it cannot print the checker's receipt or
+  // exit its host process. This is a bounded test context, not a security sandbox.
+  const adapterContext = vm.createContext({
+    window: browser,
+    setTimeout,
+    clearTimeout,
+    fetch: () => { throw new Error('adapter used standalone fetch'); },
+    console: Object.freeze({ log() {}, info() {}, warn() {}, error() {} }),
+  }, { codeGeneration: { strings: false, wasm: false } });
   const apiUrl = pathToFileURL(process.env.MOCK_DASHBOARD_API);
-  apiUrl.searchParams.set('case', String(checkBridge.caseId++));
-  const { apiRequest, isDashboardPage } = await import(apiUrl.href);
+  const modules = new Map();
+  for (const name of ['api.js', 'store.js', 'utils.js']) {
+    const source = await readFile(new URL(name, apiUrl), 'utf8');
+    modules.set(`./${name}`, new vm.SourceTextModule(source, {
+      context: adapterContext, identifier: `generated-adapter/${name}`,
+    }));
+  }
+  const apiModule = modules.get('./api.js');
+  await apiModule.link(specifier => {
+    assert.ok(['./store.js', './utils.js'].includes(specifier), `unsupported adapter import: ${specifier}`);
+    return modules.get(specifier);
+  });
+  await apiModule.evaluate({ timeout: 1000 });
+  const { apiRequest, isDashboardPage } = apiModule.namespace;
   assert.equal(isDashboardPage(), true, 'adapter did not select the mock host SDK');
 
   for (const [input, endpoint, path] of [
@@ -90,8 +108,6 @@ async function checkBridge(source, mutate = () => {}) {
   assert.deepEqual(endpoints.at(-1), ['apiPost', 'page/config']);
   assert.equal(readyCalls, 8);
 }
-checkBridge.caseId = 0;
-
 // A broken served script must fail the positive check, before negative controls.
 await checkBridge(script);
 console.log('served script parsed; mock SDK ready and generated adapter paths passed');
