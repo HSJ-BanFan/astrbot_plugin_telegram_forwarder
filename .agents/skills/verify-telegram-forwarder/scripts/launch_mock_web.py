@@ -9,6 +9,7 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -27,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[4]
 MOCK_TOKEN = "sa04-mock-only-token"
 MOCK_AI_KEY = "synthetic-ai-key-never-valid"
 MOCK_PASSWORD = "synthetic-proxy-password-never-valid"
+SCRIPTS = Path(__file__).resolve().parent
 
 
 def external_directory(value: str) -> Path:
@@ -412,7 +414,7 @@ def make_mock_server(data_root: Path):
               const [status, config] = await Promise.all([mockGet('/api/status'), mockGet('/api/config')]);
               return {ok: true, data: {status: status.data, config: config.data.config, qqGroups: {}, tgChannels: {}}};
             }
-            return mockGet('/api/' + endpoint.replace(/^page\\//, ''));
+            return mockGet('/api/' + endpoint.replace(/^page\//, ''));
           },
           apiPost: async () => ({ok: false, message: 'Writes disabled in mock Dashboard bridge'})
         };
@@ -436,7 +438,31 @@ def make_mock_server(data_root: Path):
     return server, loop, sender_spy, stop
 
 
-def web_negative_controls(url: str):
+def prepare_dashboard_checks(data_root: Path, env: dict[str, str]):
+    node = shutil.which("node")
+    if not node:
+        raise RuntimeError("Doctor requires Node on PATH for dynamic Dashboard checks")
+    assets = data_root / "dashboard-assets"
+    assets.mkdir()
+    for name in ("api.js", "store.js", "utils.js"):
+        shutil.copyfile(ROOT / "pages" / "dashboard" / "assets" / "js" / name, assets / name)
+    (assets / "package.json").write_text('{"type":"module"}', encoding="utf-8")
+    if "NODE_OPTIONS" not in env:
+        node_guard = data_root / "node-offline.cjs"
+        shutil.copyfile(SCRIPTS / "node_offline.cjs", node_guard)
+        env["NODE_OPTIONS"] = f'--require="{node_guard.as_posix()}"'
+    env.update(
+        MOCK_BRIDGE_SCRIPT=str(data_root / "served-bridge.js"),
+        MOCK_BRIDGE_RESPONSES=str(data_root / "bridge-responses.json"),
+        MOCK_DASHBOARD_API=str(assets / "api.js"),
+    )
+    return [
+        ("served-bridge-syntax", [node, "--check", env["MOCK_BRIDGE_SCRIPT"]]),
+        ("served-bridge-adapter", [node, "-e", "import(process.argv[1])", (SCRIPTS / "dashboard_bridge.mjs").as_uri()]),
+    ]
+
+
+def web_negative_controls(url: str, data_root: Path, commands, env):
     opener = build_opener(ProxyHandler({}))
 
     def fetch(path, token=None, method="GET"):
@@ -469,6 +495,27 @@ def web_negative_controls(url: str):
     assert static == status == sent == 200 and html
     assert json.loads(status_body)["data"]["queue"]["total"] == 0
     assert disabled == 403
+    login, login_body = fetch("/api/login/status", MOCK_TOKEN)
+    assert login == 200
+    (data_root / "served-bridge.js").write_bytes(bridge_js)
+    (data_root / "bridge-responses.json").write_text(
+        json.dumps({
+            "/api/status": json.loads(status_body),
+            "/api/config": json.loads(body),
+            "/api/login/status": json.loads(login_body),
+        }),
+        encoding="utf-8",
+    )
+    dashboard_checks = []
+    for label, command in commands:
+        result = subprocess.run(
+            command, cwd=ROOT, env=env, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=30, check=False,
+        )
+        print(f"{label}: exit {result.returncode}\n{redact(result.stdout + result.stderr)}", flush=True)
+        if result.returncode:
+            raise AssertionError(f"{label} failed (exit {result.returncode}): {redact(result.stdout + result.stderr)}")
+        dashboard_checks.append({"check": label, "exit_code": result.returncode})
     return {
         "missing_token_http": missing,
         "wrong_token_http": wrong,
@@ -479,6 +526,8 @@ def web_negative_controls(url: str):
         "dashboard_static_http": dashboard,
         "dashboard_assets_http": dashboard_assets,
         "synthetic_dashboard_bridge_http": bridge,
+        "dashboard_checks": dashboard_checks,
+        "dashboard_evidence": "Node browser stubs, served mock SDK and unmodified generated API adapter",
         "empty_queue_http": status,
         "session_route_disabled_http": disabled,
         "sender_spy_http": sent,
@@ -503,15 +552,21 @@ def main():
         parser.error("port must be 0..65535 and duration must be 0..3600")
     parent = external_directory(args.data_dir)
     out = external_directory(args.out) if args.out else parent
-    report = {"evidence": "synthetic HTTP only", "ok": False}
+    report = {"evidence": "synthetic HTTP and Node adapter checks only", "ok": False}
     exit_code = 1
     with tempfile.TemporaryDirectory(prefix="sa04-mock-", dir=parent) as temporary:
         data_root = Path(temporary).resolve()
         env = isolated_environment(data_root)
+        commands = prepare_dashboard_checks(data_root, env) if args.self_test else []
+        allowed = {tuple(command) for _, command in commands}
+
+        def dashboard_policy(executable, command, cwd, child_env):
+            return not isinstance(command, str) and tuple(command) in allowed and cwd == ROOT and child_env == env
+
         os.environ.clear()
         os.environ.update(env)
         tempfile.tempdir = str(data_root)
-        guard = NetworkGuard(data_root=data_root)
+        guard = NetworkGuard(process_policy=dashboard_policy, data_root=data_root)
         guard.install()
         http_server = loop = thread = None
         try:
@@ -534,7 +589,7 @@ def main():
             )
             report["port"] = port
             if args.self_test:
-                report["web_controls"] = web_negative_controls(url)
+                report["web_controls"] = web_negative_controls(url, data_root, commands, env)
                 assert len(spy) == 1
                 report["sender_spy_count"] = len(spy)
             else:

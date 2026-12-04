@@ -10,6 +10,11 @@ Source ownership is `core/web_admin.py`, `web/assets/js/api.js`, and `scripts/da
 Run `tests/test_web_admin.py`, `tests/test_web_frontend_assets.py`, `tests/test_web_context_with_action.py`, and `tests/test_web_status_polling.py`.
 The launcher self-test additionally requests the real loopback HTTP server with missing and wrong tokens, checks both masks,
 loads the index, checks an empty queue, and confirms session export is disabled in mock mode.
+It also parses the HTTP-served mock bridge and executes the generated API adapter under Node browser stubs.
+`tests/test_mock_dashboard_bridge.py` exercises the real bridge route generator with a passing control and failing
+syntax, missing-SDK, wrong-path, and write-enabled controls. The adapter check requires mock SDK installation,
+awaited ready, legacy and page endpoint normalization, exact read paths, dashboard aggregation, and write rejection.
 
 Mock HTTP does not establish rendered UI, browser token persistence, production WebAdmin, or Dashboard bridge/iframe acceptance.
+Node browser stubs establish the bounded synthetic adapter assertions only, not real AstrBot host SDK behavior.
 The launcher does not save config or import real sessions. The mock token and all sensitive test fields are synthetic.

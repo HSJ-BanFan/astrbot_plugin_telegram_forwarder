@@ -45,6 +45,11 @@ The runner compiles Python, checks frontend synchronization, checks each first-p
 runs full and targeted pytest, and drives the mock HTTP service. It also inspects a `git archive HEAD` tar.
 The standalone Node merge-rule command requires `MERGE_ASSETS` to be the file URL of `web/assets` or an isolated asset copy.
 The runner supplies this environment variable. Preserve this condition when reporting a standalone run.
+The mock self-test parses the bridge JavaScript returned by HTTP with `node --check`, then runs it with Node browser stubs.
+It imports an unmodified copy of the generated Dashboard API adapter, requires the mock SDK and awaited `ready()`,
+and checks endpoint normalization, status/config/login paths, dashboard aggregation, and rejection of writes without HTTP.
+Invalid syntax, a missing SDK, a wrong request path, and enabled writes must fail the same gate.
+Both the full runner and standalone mock self-test require Node; these adapter checks do not establish browser rendering or real host acceptance.
 Commit or stage packaging changes before pytest. The existing package tests prefer the index. The runner's separate archive check uses HEAD.
 
 Require exit code zero from every command and `ok: true` in the timestamped JSON report.
@@ -75,6 +80,7 @@ Keep original command logs only in the external review directory. Scan changed G
 Read [features/README.md](features/README.md) for the five feature groups and their source/test mapping.
 Mock HTTP evidence does not establish browser rendering, Dashboard iframe acceptance, real AstrBot loading, account login,
 Telegram capture, QQ delivery, or AI service behavior. Independent review remains required.
+The Node adapter evidence uses a synthetic SDK and stubbed browser APIs with recorded loopback HTTP responses.
 
 `.gitattributes` uses `export-ignore` to omit developer assets from `git archive` and AstrBot installation archives.
 The `.agents/` directory is excluded too. Runtime files and the 53-character archive path budget remain required by `tests/test_install_package.py`.
