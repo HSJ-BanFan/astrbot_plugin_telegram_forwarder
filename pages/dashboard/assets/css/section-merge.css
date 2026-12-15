@@ -41,9 +41,9 @@
 
 .merge-order-hint {
   margin: 0;
-  padding: 10px 12px;
-  border-left: 3px solid var(--primary);
-  border-radius: 4px 8px 8px 4px;
+  padding: 10px 14px;
+  border: 1px solid var(--border-glow);
+  border-radius: 10px;
   color: var(--muted);
   background: var(--primary-soft);
   font-size: 12px;
@@ -115,7 +115,7 @@
 }
 
 .merge-draft {
-  color: #92400e;
+  color: var(--warning-ink);
   background: var(--warning-soft);
 }
 
@@ -190,20 +190,25 @@
 
 .input-with-unit {
   position: relative;
+  display: flex;
+  align-items: center;
   min-width: 0;
 }
 
 .input-with-unit input {
-  padding-right: 44px;
+  padding-right: 48px;
+  font-variant-numeric: tabular-nums;
 }
 
 .input-with-unit > span {
   position: absolute;
-  right: 13px;
-  top: 50%;
-  transform: translateY(-50%);
+  right: 10px;
+  padding: 2px 7px;
+  border-radius: 6px;
   color: var(--muted);
-  font-size: 12px;
+  background: var(--inset);
+  font-size: 11px;
+  font-weight: 700;
   pointer-events: none;
 }
 

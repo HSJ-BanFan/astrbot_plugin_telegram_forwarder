@@ -2,188 +2,240 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="resources/img/logo/preview-dark.png">
-  <img src="resources/img/logo/preview-light.png" width="220" alt="AstrBot Telegram Forwarder Logo">
+  <img src="resources/img/logo/preview-light.png" width="210" alt="AstrBot Telegram Forwarder Logo">
 </picture>
 
 # ✈️ 电报搬运工
 
-<i>🚛 我们只是电报的搬运工</i>
+<i>🚛 我们只是电报的搬运工 —— 为 AstrBot 打造的 Telegram 全媒体自动监控与智能转发插件</i>
 
-![License](https://img.shields.io/badge/license-AGPL--3.0-green?style=flat-square)
-![Python](https://img.shields.io/badge/python-3.10+-blue?style=flat-square&logo=python&logoColor=white)
-![AstrBot](https://img.shields.io/badge/framework-AstrBot-ff6b6b?style=flat-square)
+<p>
+  <img src="https://img.shields.io/badge/version-v0.9.2-0ea5e9?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/license-AGPL--3.0-22c55e?style=flat-square" alt="License">
+  <img src="https://img.shields.io/badge/python-3.10+-3b82f6?style=flat-square&logo=python&logoColor=white" alt="Python">
+  <img src="https://img.shields.io/badge/AstrBot-%3E%3D4.26.0%2C%3C5-ff6b6b?style=flat-square" alt="AstrBot">
+</p>
+
+<p>
+  <a href="#-5-分钟快速上手">快速上手</a> ·
+  <a href="#-核心特性与架构">核心特性</a> ·
+  <a href="#-效果预览">效果预览</a> ·
+  <a href="#-指令帮助">指令帮助</a> ·
+  <a href="#-web-管理页面">Web 控制台</a> ·
+  <a href="#-配置说明">配置说明</a> ·
+  <a href="#-常见问题">常见问题</a>
+</p>
 
 </div>
 
+---
+
 ## 📖 简介
 
-一款为 [AstrBot](https://astrbot.app) 设计的功能强大的 Telegram 消息转发插件。它支持自动监控指定的公开频道，并将其中的文字、图片、音频及文件实时同步至您的 QQ 群或另一个 Telegram 频道。
+一款专为 [AstrBot](https://astrbot.app) 设计的 Telegram 频道/群组监控与自动转发插件。通过 Telethon 协议登录用户会话后，插件可持续监控指定的公开或已加入频道，将文字、图片（含原生多图相册）、音频、视频与文件经过多级安全过滤与合并整理后，可靠投递到 **QQ 群**（支持 OneBot 11 与 QQ 官方机器人）或 **目标 Telegram 频道**，并提供内嵌 Dashboard 与独立 Web 管理控制台。
 
 ---
 
-## 📌 目录
-- [📖 简介](#-简介)
-- [✨ 功能特性](#-功能特性)
-- [🚀 效果预览](#-效果预览)
-- [🛠️ 指令帮助](#️-指令帮助)
-- [🌐 Web 管理页面](#-web-管理页面)
-- [⚙️ 配置说明](#️-配置说明)
-  - [1. 账号连接](#1-账号连接)
-  - [2. 获取登录 Session](#2-获取登录-session)
-  - [3. 目标平台配置](#3-目标平台配置)
-  - [4. 源频道配置](#4-源频道配置)
-  - [5. 全局转发配置](#5-全局转发配置)
-  - [6. 跨环境部署：路径映射](#6-跨环境部署路径映射astrbot-与-napcat-部署方式不同时必读)
-- [💡 常见问题](#-常见问题)
-- [❤️ 支持](#️-支持)
+## ⚡ 5 分钟快速上手
+
+### 环境要求
+
+- **AstrBot**：`>=4.26.0, <5`
+- **Python**：`3.10+`
+- **目标平台**：QQ 群转发需已接入 `aiocqhttp`（如 NapCat、LuckyLilliaBot 等 OneBot 11 实现端）或 `qq_official`；Telegram 目标转发共用已登录的 Telethon 会话。
+
+### 四步完成部署
+
+1. **安装插件**
+   - **方式 A（推荐）**：在 AstrBot WebUI 插件市场搜索 `电报搬运工`（`astrbot_plugin_telegram_forwarder`）直接安装。
+   - **方式 B（手动）**：将仓库克隆至 `data/plugins/astrbot_plugin_telegram_forwarder`，在 AstrBot 运行环境中安装 `requirements.txt` 依赖后重载插件。
+2. **填写 Telegram API 凭证与代理**
+   - 前往 [my.telegram.org](https://my.telegram.org) 获取 `api_id` 与 `api_hash`。
+   - 若部署环境需要代理访问 Telegram，在 `proxy_config` 中填写协议（`socks5` / `http` / `socks4`）、IP/域名、端口及可选认证信息。
+   - > Docker 部署且代理运行在宿主机时，代理主机请填写 `host.docker.internal`，不要填写 `127.0.0.1`。
+3. **完成 Telegram 账号登录**（任选其一）
+   - **Web 控制台登录（推荐）**：打开 AstrBot 插件 Dashboard 页面（或独立 Web 管理页），按向导填写手机号与**验证码原文**即可。
+   - **聊天指令登录**：发送 `/tg login start <手机号>`，收到验证码后发送 `/tg login code <每位数字加 1 后的验证码>`（详见 [获取登录 Session](#2-获取登录-session)）。
+   - **本地脚本生成**：在不便交互的服务器上，可本地运行 `python relogin.py` 生成 `user_session.session` 后在配置页上传。
+4. **配置转发关系**
+   - 进入 Web 控制台 **「转发关系」** 页面，将 Telegram 源频道拖拽连线至 QQ 目标群，或直接填写 `target_qq_session` / `target_channel` 并使用 `/tg add <频道用户名>` 添加频道。
 
 ---
 
-## ✨ 功能特性
+## ✨ 核心特性与架构
 
-* **🌐 多平台同步**
-  * 支持转发至 **QQ 群** (通过 NapCat/OneBot 11)。
-  * 支持转发至 **Telegram 频道** (通过 Telethon 会话转发)。
-* **📦 全媒体类型支持**
-  * **图文消息**: 自动识别并保持格式同步。
-  * **音频/文件**: 支持常见媒体与文件类型搬运。
-  * **APK 失败降级**: QQ 拒收 `.apk/.xapk/.apkm/.apks` 时，可自动改走直链或压缩包发送。
-* **🛠️ 高级控制逻辑**
-  * **灵活过滤**: 内置关键词黑名单与正则表达式过滤引擎。
-  * **冷启动支持**: 可指定历史日期开始搬运。在频道设置中指定 `start_time` (格式: YYYY-MM-DD) 即可。
-  * **转发查重**: 自动识别频道间的转发关系，避免监控多个关联频道时出现重复消息。
-  * **协议登录**: 使用 Telethon 客户端登录，支持转发您已加入的所有频道。
+### 工作流水线
+
+```mermaid
+flowchart LR
+    TG["Telegram 来源频道"] --> Fetch["定时抓取与回溯\n(start_time / msg_limit)"]
+    Fetch --> Album["相册聚合等待\n(album_settle_seconds)"]
+    Album --> Merge["合并规则分组\n(KeywordNextNMerge)"]
+    Merge --> Filter["多级过滤与查重\n(关键词 / 正则 / 剧透 / 二维码 / AI 视觉)"]
+    Filter --> Dispatch{"目标分发"}
+    Dispatch -->|QQ OneBot 11 / 官方| QQ["相册开关 · 大合并 · APK/文件兜底\n目标熔断 · 严格 ACK"]
+    Dispatch -->|Telegram 频道| TGSend["Telethon 会话转发"]
+    QQ --> Recall["定时自动撤回\n(auto_recall)"]
+    TGSend --> Recall
+```
+
+### 核心能力一览
+
+- **🌐 多平台目标同步**
+  - **QQ 群转发**：兼容 OneBot 11 协议端（NapCat、LuckyLilliaBot 等）以及 QQ 官方机器人（支持在 Web 端手写 `平台ID:GroupMessage:group_openid`）。
+  - **Telegram 频道转发**：直接通过已授权 Telethon 会话同步到目标频道或群组（支持 `@username` 与 `-100...` 数字 ID）。
+- **🖼️ 相册与媒体精细控制**
+  - **QQ 相册合并开关 (`qq_album_merge`)**：支持自由选择将 Telegram 原生 `grouped_id` 多图相册发为 **QQ 合并转发消息**（默认），或拍平为**一条带多张图片的普通消息**；含视频/音频/文件的混合相册自动走兼容拆分逻辑。
+  - **大合并与自动降级**：达到 `qq_merge_threshold` 自动打包为大合并转发，遇 `retcode=1200` 等错误支持自动重试并降级逐条补发。
+  - **相册完整等待**：通过 `album_settle_seconds` 与 `album_lookahead_limit` 防止媒体组被抓取窗口截断。
+  - **APK 与文件兜底**：QQ 拒收 `.apk/.xapk/.apkm/.apks` 或普通大文件时，可按策略降级为公网直链或自动压缩为 `.zip` 发送。
+- **🛡️ 内容安全与智能分组**
+  - **基础规则引擎**：支持关键词黑名单、Python 正则、剧透/遮罩消息过滤、Markdown 链接剥离及跨频道转发查重。
+  - **本地二维码 + AI 视觉双引擎**：内置 `zxing-cpp` 本地离线识别二维码（`风险二维码` / `全部二维码`），并可选接入 OpenAI 兼容视觉模型进行二次内容审核（严格 JSON 校验、接口异常 fail-open）。
+  - **智能消息合并 (`merge_rules`)**：支持 `KeywordNextNMerge`（如预警词关联后续 N 条消息），整组过滤或整组打包，避免“前一条文字预警、后一条无文字图片”漏网。
+- **⏱️ 队列韧性与生命周期防护**
+  - **定时自动撤回 (`auto_recall`)**：支持 QQ / Telegram 独立配置发送后延迟撤回、最大待处理队列上限与失败重试策略，降低平台风控风险。
+  - **熔断与严格 ACK**：支持目标连续失败快停、熔断冷却、严格 ACK 队列确认、指数退避重试、异常会话自动重建及夜间宵禁 (`curfew_time`)。
+- **🖥️ 双入口 Web 控制台**
+  - **AstrBot Dashboard 内嵌页**：复用 AstrBot 登录态，开箱即用免输 Token。
+  - **独立 Flask Web 页**：保留独立端口访问与可视化拓扑连线、运行操作、配置/Session 导入导出与代理测试。
 
 ---
 
 ## 🚀 效果预览
 
-![Preview](resources/img/preview.png)
+### Web 管理控制台
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="resources/img/web-overview.png" alt="运行总览与实时队列控制" />
+      <p align="center"><b>运行总览</b>：连接状态、发送统计、队列分布与手动抓取/暂停控制</p>
+    </td>
+    <td width="50%">
+      <img src="resources/img/web-topology.png" alt="转发关系工作台与连线拓扑" />
+      <p align="center"><b>转发关系工作台</b>：可视化拖拽配置 Telegram 频道与 QQ 群映射关系</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="resources/img/web-qq-strategy.png" alt="QQ 发送策略与相册合并开关" />
+      <p align="center"><b>QQ 发送策略</b>：集中管理相册合并开关、大合并、媒体兜底与熔断阈值</p>
+    </td>
+    <td width="50%">
+      <img src="resources/img/web-merge-rules.png" alt="消息合并规则配置" />
+      <p align="center"><b>合并规则</b>：可视化编排 KeywordNextNMerge 规则与时间窗口</p>
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary><b>💬 查看 QQ 群实际转发消息效果示例</b></summary>
+<br>
+<p align="center">
+  <img src="resources/img/preview.png" alt="QQ 群消息转发效果预览" width="760" />
+</p>
+</details>
 
 ---
 
 ## 🛠️ 指令帮助
 
-| 指令 (Command) | 参数 (Arguments) | 功能说明 (Description) |
+所有指令均以 `/tg` 为命令组前缀：
+
+| 指令 | 参数 | 功能说明 |
 | :--- | :--- | :--- |
-| `/tg add` | `<频道用户名>` | 添加需要监控的 Telegram 频道。 |
-| `/tg rm` | `<频道用户名>` | 移除已监控 of Telegram 频道。 |
-| `/tg ls` | - | 列出当前所有正在监控的频道及其配置摘要。 |
-| `/tg check` | - | 立即检查并尝试抓取和发送待发送队列消息。 |
-| `/tg status` | - | 查看插件运行状态及转发成功率等统计数据。 |
-| `/tg pause` | - | 暂停抓取和发送任务（队列会保留）。 |
-| `/tg resume` | - | 恢复抓取和发送任务。 |
-| `/tg queue` | - | 查看当前待发送队列中的消息条数与详情。 |
-| `/tg clearqueue`| `[频道用户名\|all]` | 清空特定频道或全部频道的待发送队列。 |
-| `/tg get` | `[global\|频道用户名]` | 查看全局或特定频道的完整详细配置参数。 |
-| `/tg set` | `<目标> <字段> <值>` | 修改特定的配置参数（支持目标为全局或特定频道）。 |
-| `/tg login start`| `[手机号]` | 开始 Telegram 账号登录流程（触发验证码发送）。 |
-| `/tg login code` | `<验证码>` | 提交验证码。**(注意：输入命令行时需每位数字加 1 混淆)**。 |
-| `/tg login password`| `<两步验证密码>`| 提交两步验证 (2FA) 密码以完成登录。 |
-| `/tg login status`| - | 查看当前登录流程的状态和步骤。 |
-| `/tg login cancel`| - | 取消当前的登录流程。 |
-| `/tg login reset`| - | 重置当前登录状态，清理缓存并重建客户端连接。 |
-| `/tg help` | - | 显示命令帮助列表。 |
+| `/tg add` | `<频道用户名>` | 添加需要监控的 Telegram 频道 |
+| `/tg rm` | `<频道用户名>` | 移除已监控的 Telegram 频道 |
+| `/tg ls` | - | 列出当前监控的频道及配置摘要 |
+| `/tg check` | - | 立即触发一次抓取并发送待发送队列 |
+| `/tg status` | - | 查看连接状态、调度器与转发成功率统计 |
+| `/tg pause` | - | 暂停抓取和发送任务（保留待发送队列） |
+| `/tg resume` | - | 恢复抓取和发送任务 |
+| `/tg queue` | - | 查看待发送队列条数与频道分布 |
+| `/tg clearqueue` | `[频道用户名\|all]` | 清空指定频道或全部待发送队列 |
+| `/tg get` | `[global\|频道用户名]` | 查看全局或指定频道的完整配置（敏感字段自动脱敏） |
+| `/tg set` | `<目标> <字段> <值>` | 在线修改全局（`global`）或指定频道配置项 |
+| `/tg login start` | `[手机号]` | 发起 Telegram 登录并触发验证码发送 |
+| `/tg login code` | `<验证码>` | 提交验证码（**在聊天命令中提交时需每位数字加 1 混淆**） |
+| `/tg login password` | `<两步验证密码>` | 提交两步验证（2FA）密码 |
+| `/tg login status` | - | 查看当前登录状态与进度 |
+| `/tg login cancel` | - | 取消进行中的登录流程 |
+| `/tg login reset` | - | 重置登录状态、清理缓存并重建连接 |
+| `/tg debug` | `[on\|off\|status]` | 临时开启/关闭或查看 QQ 发送详细诊断日志 |
+| `/tg help` | - | 显示内置指令帮助列表 |
 
 ---
 
 ## 🌐 Web 管理页面
 
-插件支持两种 Web 管理入口：
+插件提供两个共享同一套前端能力的服务入口：
 
-1. **AstrBot Dashboard 内嵌页面**：进入 AstrBot WebUI 的插件详情页，打开插件行为里的 `dashboard` 页面。该入口复用 AstrBot Dashboard 登录态，不需要单独输入 Web Token，也不需要额外开放端口。
-2. **独立 Flask Web 管理页面**：保留给旧部署和直接浏览器访问场景，启动插件后默认监听：
+1. **AstrBot Dashboard 内嵌页面**：进入 AstrBot WebUI ➔ 插件管理 ➔ 本插件详情 ➔ 打开 `dashboard` 页面。复用 AstrBot 管理员登录态，无需单独输入 Web Token，也无需额外映射端口。
+2. **独立 Flask Web 管理页面**：适合旧版习惯或独立浏览器直连，默认监听：
    ```text
    http://127.0.0.1:8180/
    ```
-   独立 Flask 页面首次启动会自动生成随机 Web Token，并写入插件配置的 `web_config.token`。可在插件配置的 `web_config` 中修改 `enabled`、`host`、`port`、`token`；如需局域网访问，请显式将 `host` 改为 `0.0.0.0`。这些配置只影响独立 Flask 页面，不影响 AstrBot Dashboard 内嵌页面。
+   - 首次启动会自动生成随机访问 Token 并写入 `web_config.token`。
+   - **Docker 部署提示**：容器内的 `127.0.0.1` 仅指向容器自身。如需宿主机访问独立页面，请将 `web_config.host` 改为 `0.0.0.0` 并映射端口（如 `-p 127.0.0.1:8180:8180` 或 `-p 8180:8180`）。
+   - **验证码输入差异**：在 Web 页面或本地 `relogin.py` 提交验证码时，请直接输入 **Telegram 收到的验证码原文**；仅通过聊天指令 `/tg login code` 提交时才需要「每位数字加 1」。
 
-   > Docker 部署时，`127.0.0.1` 只代表容器自身。若要从宿主机浏览器访问独立页面，请将 `web_config.host` 设为 `0.0.0.0`，并在 Compose / Docker 中映射默认监听端口 `8180`（例如 `8180:8180`；仅本机访问可写成 `127.0.0.1:8180:8180`）。
+<details>
+<summary><b>🧑‍💻 开发者须知：前端源码与 Dashboard 产物同步</b></summary>
+<br>
 
-页面支持在浏览器中修改转发配置、源频道配置、查看运行状态、清空队列，以及完成 Telegram 登录。通过 Web 页面或 `relogin.py` 本地工具提交 Telegram 验证码时，请输入 Telegram 收到的验证码原文；只有使用聊天命令 `/tg login code` 时才需要输入“每位加 1 后”的验证码。
+- `web/`：唯一手工维护的前端源码目录（独立 Flask 服务直接加载，改完刷新即生效）。
+- `scripts/dashboard_overrides/`：Dashboard 插件页适配层（bridge 版 `api.js` 与模板 `index.html`）。
+- `pages/dashboard/`：**自动生成产物，禁止直接手改**。修改前端后必须同步构建并校验：
 
-### 前端源码与构建（开发者须知）
-
-两个 Web 入口共用同一份前端源码，采用「单一源目录 + 生成产物」结构：
-
-- `web/`：唯一手工编辑的前端源码目录（可零构建直接由 Flask 服务，改完刷新即可预览）。
-- `scripts/dashboard_overrides/`：Dashboard 插件页的环境适配文件（bridge 版 `api.js`、插件页 `index.html` 模板）。
-- `pages/dashboard/`：**生成产物，禁止手改**。由构建脚本从上述两处生成，`style.css` 会被合并为自包含文件，`index.html` 的 `?v=` 缓存版本号由资产内容哈希自动生成。
-
-修改前端后执行：
 ```bash
-python scripts/build_frontend.py          # 重新生成 pages/dashboard/
-python scripts/build_frontend.py --check  # 校验产物是否与源同步（pytest 亦会强制校验）
+python scripts/build_frontend.py          # 生成 pages/dashboard/
+python scripts/build_frontend.py --check  # 校验产物与源一致（pytest 会强制检查）
 ```
 
-`tests/test_web_frontend_assets.py::test_generated_dashboard_artifacts_in_sync_with_web_source` 会在产物漂移（忘记重跑构建或手改了产物）时使测试失败。
+</details>
 
 ---
 
 ## ⚙️ 配置说明
 
-### 1. 账号连接
+### 1. 基础与账号配置
 
-| 配置项 (Field) | 类型 (Type) | 默认值 (Default) | 说明 (Description) |
+| 配置项 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `phone` | `string` | `""` | 您的 Telegram 登录手机号 (国际格式，如 `+86138...`)。若使用命令登录则无需填写。 |
-| `api_id` | `int` | `0` | **(必填)** Telegram API 凭证 ID (从 [my.telegram.org](https://my.telegram.org) 获取，如 `123456`) |
-| `api_hash` | `string` | `""` | **(必填)** Telegram API 凭证 Hash (从 [my.telegram.org](https://my.telegram.org) 获取)。 |
-| `proxy_config` | `object` | 见配置页 | 结构化代理：协议、IP/域名、端口及可选账号密码；旧 `proxy` URL 自动兼容。 |
-| `telegram_session` | `file` | `[]` | 上传 `.session` 会话文件（绕过验证码/人机验证的首选方案）。 |
-
-> Docker 部署且代理运行在宿主机时，代理主机应填写 `host.docker.internal`，不要填写 `127.0.0.1`；后者会指向 AstrBot 容器自身。
->
-> [!TIP]
-> **(推荐)** 优先推荐使用命令行指令 `/tg login` 流程来直接登录，非常快捷，且无需手动配置或上传 `.session` 文件。
-
-#### 💡 申请 `api_id / api_hash` 时一直提示 `ERROR`？
-
-> [!IMPORTANT]
-> 如果 `my.telegram.org` 创建 Telegram 应用时一直提示 `ERROR`，说明您当前的代理 IP 被官方风控屏蔽了。
-> 推荐临时切换到**住宅 / ISP 静态 IP** 访问该页面。建议只在浏览器里单独配置代理，不影响系统其他网络。
+| `api_id` | `int` | `0` | **(必填)** Telegram API ID，从 [my.telegram.org](https://my.telegram.org) 获取 |
+| `api_hash` | `string` | `""` | **(必填)** Telegram API Hash，从 [my.telegram.org](https://my.telegram.org) 获取 |
+| `phone` | `string` | `""` | 登录手机号（国际格式如 `+86138...`），使用命令登录时可留空 |
+| `proxy_config` | `object` | `socks5 / "" / 0` | 结构化代理配置（`protocol`、`host`、`port`、`username`、`password`），自动兼容旧版 `proxy` URL |
+| `telegram_session` | `file` | `[]` | 上传本地生成的 `.session` 文件（规避验证码/人机拦截的首选方案） |
+| `web_config` | `object` | `127.0.0.1:8180` | 独立 Flask 服务配置，含 `enabled`、`host`、`port`、`token`（修改 `host`/`port` 后重载生效） |
+| `debug_enabled_default` | `bool` | `false` | 启动时默认开启 QQ 发送详细诊断日志（也可通过 `/tg debug` 临时切换） |
 
 <details>
-<summary><b>🎁 免费获取试用 IP（手动配置）</b></summary>
+<summary><b>💡 申请 api_id / api_hash 时一直提示 ERROR 怎么办？</b></summary>
 <br>
 
-##### 第一步：获取试用住宅 IP
-1. 打开 <a href="https://www.lycheeip.com/home/ip?utm_source=chatgpt.com" target="_blank">免费获取住宅 / ISP 静态 IP 代理服务商</a> 并注册账号。
-2. 进入个人中心，联系客服发送您的用户 ID，申请试用住宅 IP / 动态住宅流量。
-3. 开通后，在后台生成代理信息（格式通常为 `hostname:port:username:password`）。
-   - 例如：`global.example.com:10000:username-session-xxxx:password`
-   - 将其拆分为四部分：**地址** (`global.example.com`)、**端口** (`10000`)、**用户名** 与 **密码**。
+`my.telegram.org` 对高频机房/共享出口 IP 风控极严。如果创建应用一直提示 `ERROR`，通常只需临时切换浏览器出口 IP 即可（建议仅在浏览器侧处理，不改动整机系统网络）：
 
-   <img src="resources/img/proxy-trial.png" alt="代理试用开通示例" style="max-width: 100%; margin: 10px 0;" />
+1. **方案一：使用 Firefox 浏览器免费 VPN（推荐、免额外配置）**
+   - 可使用 Firefox 官方内置的免费 VPN（部分地区分阶段开放），或在 Firefox 扩展商店安装主流免费扩展（如 Proton VPN、Windscribe 等）。
+   - 虽然这类出口未必是住宅 IP，但实测 IP 纯净度通常足以通过 `my.telegram.org` 验证，且**仅作用于 Firefox 浏览器内部流量**。
+2. **方案二：在 Firefox 中单独配置自有代理 + 核验 IP 纯净度**
+   - 打开 Firefox ➔ **设置** ➔ **常规** ➔ **网络设置** ➔ **设置** ➔ 选择 **「手动配置代理」**，填入 HTTP 代理主机与端口并勾选「也将此代理用于 HTTPS」（切勿把 `host:port:user:pass` 整串直接填进地址栏）。
+   - 保存后访问任意页面输入代理账密认证，并可通过 IPPure 等工具确认出口为原生/住宅/低风险 IP 后再重试 `my.telegram.org`。
 
-##### 第二步：在 Firefox 浏览器中单独配置代理
-1. 打开 Firefox ➔ **设置** ➔ **常规** ➔ **网络设置** ➔ **设置**。
-2. 选择 **“手动配置代理”**。
-3. 输入解析出来的 HTTP 代理和端口，并勾选“也将此代理用于 HTTPS”。
-   - **HTTP 代理**：`global.example.com`
-   - **端口**：`10000`
-   > [!WARNING]
-   > 注意：切勿把整行带有密码的格式直接填入代理栏！
-
-   <img src="resources/img/firefox-proxy-settings.png" alt="Firefox 代理配置" style="max-width: 100%; margin: 10px 0;" />
-
-4. 保存后，在 Firefox 中访问 `https://api.ipify.org`，在弹出的认证框中填入代理用户名和密码。若显示的 IP 已经变成代理出口 IP，代表配置成功。
-
-##### 第三步：检查代理出口 IP 质量
-可使用 [IPPure](https://ippure.com/?utm_source=chatgpt.com) 检测 IP 类别。确保为原生住宅（ISP）IP，尽量避免 Hosting 机房、Cloud、VPS 或是各大云厂商的 ASN。
-
-<img src="resources/img/ippure-check-result.png" alt="IPPure 检测结果" style="max-width: 100%; margin: 10px 0;" />
-
-</details>
-
-<details>
-<summary><b>💰 付费获取静态 IP（直接订阅链接）</b></summary>
-<br>
-
-* 机场订阅：<a href="https://mitce.net/aff.php?aff=41410" target="_blank">订阅台湾 / 香港静态 IP</a>（约每月 3 元 / 100GB，具体以页面信息为准）
-
-**使用方法：**
-购买后复制订阅链接，直接导入您常用的代理客户端软件（如 Clash、v2rayN、Shadowrocket 等），开启系统代理或配合浏览器代理插件使用即可，无需进行任何繁琐的浏览器手动配置。
+<table>
+  <tr>
+    <td width="50%">
+      <img src="resources/img/firefox-proxy-settings.png" alt="Firefox 浏览器单独配置代理示例" />
+      <p align="center">Firefox 手动配置独立代理示例</p>
+    </td>
+    <td width="50%">
+      <img src="resources/img/ippure-check-result.png" alt="出口 IP 纯净度核验示例" />
+      <p align="center">出口 IP 纯净度检测示例（避免高风险机房段）</p>
+    </td>
+  </tr>
+</table>
 
 </details>
 
@@ -191,188 +243,198 @@ python scripts/build_frontend.py --check  # 校验产物是否与源同步（pyt
 
 ### 2. 获取登录 Session
 
-#### 方案 A：使用内置登录命令（推荐 🌟）
-1. 发送 `/tg login start <手机号>` 命令，随后您会在 Telegram 客户端收到验证码。
-2. 发送 `/tg login code <验证码>` 命令，根据提示输入验证码。
-   > [!CAUTION]
-   > 为了增强在 QQ 平台上的传输安全性，**请将验证码的每一位数字加 1 之后输入**（例如接收到验证码 `25691`，则实际发送 `/tg login code 36702`）。
-
-#### 方案 B：使用本地工具生成 Session
-若服务器触发了 CF 人机验证导致登录失败，或 Docker 环境无法便捷交互，可在本地生成会话：
-1. **进入插件目录**：
-   ```bash
-   cd data/plugins/astrbot_plugin_telegram_forwarder
-   ```
-2. **运行登录工具**（确保已安装 `telethon` 依赖）：
-   ```bash
-   python relogin.py
-   ```
-3. 按提示输入手机号与验证码**原文**（**不要**每位加 1），生成的 `user_session.session` 会自动保存至数据目录。
-4. **重启 AstrBot** 即可生效。
+- **方案 A：Web 控制台登录（推荐）** —— 在 AstrBot Dashboard 或独立 Web 页的「Telegram 登录」界面按引导输入手机号与收到的**验证码原文**。
+- **方案 B：内置聊天指令** —— 发送 `/tg login start <手机号>`，收到验证码后发送 `/tg login code <加密验证码>`：
+  > [!CAUTION]
+  > 为避免在 QQ 聊天记录中明文传输登录验证码，**请将验证码每一位数字加 1 后再发送**（`9` 变 `0`）。例如收到 `25691`，则发送 `/tg login code 36702`。
+- **方案 C：本地工具离线生成** —— 若服务器触发人机验证，可在本地有网环境进入插件目录执行 `python relogin.py`（输入验证码**原文**），生成的 `user_session.session` 会保存至数据目录，或通过配置页 `telegram_session` 直接上传。
 
 ---
 
 ### 3. 目标平台配置
 
-| 配置项 (Field) | 类型 (Type) | 默认值 (Default) | 说明 (Description) |
+| 配置项 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `target_qq_session` | `list[string]` | `[]` | 接收消息的 QQ 目标会话列表（支持群号，或完整会话名如 `平台ID:GroupMessage:群号`）。QQ 官方机器人不提供群列表 API，请在 Web「转发关系」手写 `平台ID:GroupMessage:group_openid`。 |
-| `target_channel` | `string` | `""` | 接收消息的 TG 目标频道 ID（例如 `@my_channel_name` 或 `-100xxxxxxx`）。 |
+| `target_qq_session` | `list[string]` | `[]` | 全局 QQ 目标会话列表（支持纯群号，或完整会话名 `平台ID:GroupMessage:群号`）。QQ 官方机器人无群列表 API，请填写 `平台ID:GroupMessage:group_openid` |
+| `target_channel` | `string` | `""` | Telegram 目标频道（如 `@my_channel_name` 或 `-100xxxxxxx`） |
 
 ---
 
-### 4. 源频道配置
+### 4. 源频道配置 (`source_channels`)
 
-在配置列表中，您可以为每个 Telegram 频道进行专属的精细化配置：
+每个来源频道可独立配置以下参数（三态字段可选 `继承全局` / `开启` / `关闭`）：
 
-| 配置项 (Field) | 类型 (Type) | 默认值 (Default) | 说明 (Description) |
+| 配置项 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `channel_username` | `string` | - | **(必填)** 监控的 Telegram 频道用户名 (不带 @)。 |
-| `target_qq_sessions`| `list` | `[]` | 专属 QQ 接收会话列表，填写则覆盖全局 QQ 配置，留空使用全局。 |
-| `start_time` | `string` | `""` | 补发历史消息的起始日期 (格式：`YYYY-MM-DD`)。留空则仅转发新消息。 |
-| `check_interval` | `int` | `0` | 专属抓取间隔 (秒)，为 `0` 时使用全局检测间隔。 |
-| `msg_limit` | `int` | `10` | 单次检测的最大抓取数量上限。推荐设为 5 ~ 20。 |
-| `priority` | `int` | `0` | 转发优先级。数值越大优先级越高。高优先级频道的消息将优先于低优先级频道发送。 |
-| `forward_types` | `list` | `["文字","图片","视频","音频","文件"]` | 允许搬运的消息类型。 |
-| `max_file_size` | `float` | `0` | 单个文件/媒体大小上限限制 (MB)，`0` 表示不限制。 |
-| `ignore_global_filters`| `bool`| `false` | 开启后将忽略全局过滤关键词和正则，仅执行该频道本身的过滤规则。 |
-| `filter_keywords` | `list` | `[]` | 专属过滤关键词列表，包含这些词的消息将被丢弃。 |
-| `filter_regex` | `string` | `""` | 专属的 Python 正则表达式过滤规则。 |
-| `filter_spoiler_messages`| `string`| `"继承全局"` | 是否过滤剧透/遮罩消息。可选：`继承全局`、`开启`、`关闭`。 |
-| `filter_qr_code_images`| `string`| `"继承全局"` | 是否过滤含二维码的 Telegram 图片。可选：`继承全局`、`开启`、`关闭`；相册中任一图片命中时跳过整个相册。 |
-| `strip_markdown_links`| `string` | `"继承全局"` | 开启后 [文本](链接) 只保留「文本」。可选：`继承全局`、`开启`、`关闭`。 |
-| `monitor_keywords` | `list` | `[]` | 监听关键词，命中后立即触发转发（不受检测间隔限制）。 |
-| `monitor_regex` | `string` | `""` | 监听正则表达式，命中后立即触发转发。 |
+| `channel_username` | `string` | - | **(必填)** 来源频道用户名（不带 `@`）或私有频道数字 ID |
+| `target_qq_sessions` | `list` | `[]` | 专属 QQ 目标会话列表；非空时覆盖全局 `target_qq_session` |
+| `start_time` | `string` | `""` | 历史补发起始日期（`YYYY-MM-DD`）；留空仅监听新消息 |
+| `check_interval` | `int` | `0` | 专属抓取间隔（秒）；`0` 表示沿用全局 `check_interval` |
+| `msg_limit` | `int` | `10` | 单次检测最大抓取条数（推荐 `5 ~ 20`） |
+| `priority` | `int` | `0` | 发送优先级（`>=1` 时数值越大越优先，`0` 为最低） |
+| `forward_types` | `list` | 全选 5 类 | 允许搬运的消息类型：`文字` / `图片` / `视频` / `音频` / `文件` |
+| `max_file_size` | `float` | `0` | 除图片外单文件大小上限（MB），`0` 为不限制 |
+| `exclude_text_on_media` | `string` | `"继承全局"` | 含媒体消息是否仅发送媒体不带文本（三态） |
+| `ignore_global_filters` | `bool` | `false` | 开启后跳过全局关键词/正则过滤，仅执行本频道过滤规则 |
+| `filter_keywords` | `list` | `[]` | 专属过滤关键词，命中后丢弃消息 |
+| `filter_regex` | `string` | `""` | 专属 Python 正则过滤规则 |
+| `filter_spoiler_messages` | `string` | `"继承全局"` | 是否过滤 Telegram 剧透/遮罩消息（三态） |
+| `filter_qr_code_images` | `string` | `"继承全局"` | 是否过滤含二维码的图片；相册任一图片命中则跳过整组（三态） |
+| `strip_markdown_links` | `string` | `"继承全局"` | 是否将 `[文本](链接)` 剥离为纯文本（三态） |
+| `monitor_keywords` | `list` | `[]` | 监听关键词，命中后立即触发转发 |
+| `monitor_regex` | `string` | `""` | 监听正则表达式，命中后立即触发转发 |
 
 ---
 
-### 5. 全局转发配置
+### 5. 全局转发配置 (`forward_config`)
 
-配置全局的行为参数与兜底策略：
+#### 高频核心参数
 
-| 配置项 (Field) | 类型 (Type) | 默认值 (Default) | 说明 (Description) |
+| 配置项 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `qq_merge_threshold`| `int` | `0` | QQ 大合并阈值：当待发消息数 >= 此值时，打包成一条合并转发消息。设为 <=1 禁用。建议 5~10。 |
-| `qq_big_merge_mode` | `string` | `"独立频道"` | 合并范围。`独立频道`：按频道独立合并（推荐）；`混合所有频道`：混合合并；`关闭`。 |
-| `use_channel_title` | `bool` | `true` | 是否在 From 头部显示频道名称（而非 ID）。 |
-| `enable_deduplication`| `bool`| `true` | 是否启用转发查重，避免多频道监控时发送重复的转发消息。 |
-| `exclude_text_on_media`| `bool`| `false` | 开启后，包含媒体的消息将只发送媒体，不再发送任何文本。 |
-| `filter_spoiler_messages`| `bool`| `false` | 是否全局过滤剧透/遮罩消息（文本或媒体剧透）。 |
-| `filter_qr_code_images`| `bool`| `false` | 是否在发送前检测并过滤含二维码的 Telegram 图片；相册中任一图片命中时跳过整个相册。 |
-| `strip_markdown_links`| `bool` | `false` | 是否全局剥离 Markdown 链接，仅保留链接标题。 |
-| `forward_types` | `list` | `["文字","图片","视频","音频","文件"]` | 全局允许转发的消息类型。 |
-| `max_file_size` | `float` | `0` | 全局单个媒体文件大小上限限制 (MB)，`0` 为不限制。 |
-| `apk_fallback_mode` | `string` | `"直链优先，失败转压缩包"`| QQ 拒收 APK 文件时的降级策略：`关闭`/`直链`/`压缩包`/`直链优先，失败转压缩包`。 |
-| `apk_direct_link_base_url`| `string`| `""` | APK 降级为直链时的公网下载基地址。 |
-| `file_direct_link_base_url`| `string`| `""` | 非 APK 普通文件上传失败时的公网直链下载基地址。 |
-| `check_interval` | `int` | `60` | 全局检测间隔 (秒)，即每隔多少秒抓取一次 Telegram 新消息。 |
-| `send_interval` | `int` | `60` | 发送队列的轮询周期 (秒)。 |
-| `batch_size_limit` | `int` | `3` | 单批次处理发送消息的数量上限。此值必须 >= 大合并阈值。 |
-| `qq_send_logical_unit_budget`| `int`| `0` | 每轮发送最多处理的逻辑单元数（如相册=1，单条=1），`0` 表示不额外限制。 |
-| `album_settle_seconds`| `int` | `8` | 抓到相册后等待多少秒再入队，防止相册被拆开分批发送，`0` 禁用。 |
-| `album_lookahead_limit`| `int` | `20` | 当批次大小刚好截断相册时，向后补拉的最大消息条数。 |
-| `qq_target_fail_fast_consecutive_failures`| `int`| `3` | 同一 QQ 目标连续失败达此值时，本轮跳过后续发送。 |
-| `target_circuit_fail_threshold`| `int`| `3` | 同一目标连续失败达此值时打开目标熔断。 |
-| `target_circuit_cooldown_sec`| `int`| `300` | 熔断冷却时间 (秒)。 |
-| `retention_period` | `int` | `86400` | 消息在队列中的最大保留时间 (秒)，过期自动丢弃。 |
-| `send_result_strict_ack`| `bool`| `false` | 是否开启严格确认。开启后，只有发送成功的消息才会移出队列。 |
-| `pending_retry_base_delay_sec`| `int`| `60` | 失败重试基础退避延迟 (秒)。 |
-| `pending_retry_max_delay_sec`| `int`| `1800` | 失败重试最大延迟 (秒)。 |
-| `curfew_time` | `string` | `""` | 宵禁时间段 (例如 `23:00-07:00`)，在该时间段内不抓取和发送消息。 |
-| `filter_keywords` | `list` | `[]` | 全局过滤关键词列表。 |
-| `filter_regex` | `string` | `#\s*NSFW\b\|(?:NSFW\|前方高能)\s*提前预警` | 全局过滤正则表达式。默认示例过滤 NSFW 标签和预警文字。 |
-| `ai_filter_enabled` | `bool` | `false` | 启用 OpenAI 兼容视觉模型过滤。接口失败或输出无效时默认放行。 |
-| `ai_filter_base_url` | `string` | `""` | OpenAI 兼容 API 基址，例如 `https://api.openai.com/v1`。 |
-| `ai_filter_allow_private_endpoint` | `bool` | `false` | 仅在使用受信任的 Ollama/vLLM 等本地模型时开启；默认拒绝 IP 地址端点。 |
-| `ai_filter_api_key` | `string` | `""` | AI API Key；命令查询和日志不会显示明文。 |
-| `ai_filter_model` | `string` | `""` | 支持文字和图片输入的模型名。 |
-| `ai_filter_prompt` | `string` | 内置内容安全提示词 | 自定义判断规则。代码始终追加固定 JSON 输出约束。 |
-| `ai_filter_timeout` | `int` | `20` | AI 接口总超时秒数。超时后放行。 |
-| `ai_filter_max_calls_per_cycle` | `int` | `5` | 单轮发送最多调用 AI 的消息数；额度耗尽仍执行本地二维码过滤。 |
-| `qr_filter_enabled` | `bool` | `false` | 启用本地二维码识别，优先于 AI 执行。 |
-| `qr_filter_mode` | `string` | `"风险二维码"` | `风险二维码` 或 `全部二维码`。 |
-| `qr_risk_keywords` | `list` | 内置风险词 | 风险模式匹配二维码解码后的文本或 URL。 |
-| `content_filter_max_image_mb` | `int` | `5` | 内容安全分析的单张图片大小上限。 |
-| `monitor_keywords` | `list` | `[]` | 全局监听关键词（命中后立即发送，绕过轮询延迟）。 |
-| `monitor_regex` | `string` | `""` | 全局监听正则表达式。 |
+| `check_interval` / `send_interval` | `int` | `60` / `60` | 全局抓取间隔 / 发送队列轮询周期（秒） |
+| `batch_size_limit` | `int` | `3` | 单批次发送上限（`1~20`）；启用大合并时需 `>= qq_merge_threshold` |
+| `qq_album_merge` | `bool` | `true` | 开启时 TG 原生纯图文相册发为 QQ 合并转发；关闭时拍平为单条普通图文消息 |
+| `qq_merge_threshold` | `int` | `0` | QQ 大合并阈值（`<=1` 禁用）；待发消息数达到该值打包为合并转发 |
+| `enable_deduplication` | `bool` | `true` | 多频道监控时的转发查重开关 |
+| `use_channel_title` | `bool` | `true` | `From` 头部优先显示频道标题而非 ID |
+| `curfew_time` | `string` | `""` | 宵禁时间段（如 `23:00-07:00`，支持跨天），时段内暂停抓取与发送 |
 
-默认合并规则还提供了一个 `xinjingdaily` 示例：当消息命中 `NSFW/前方高能 + 提前预警` 时，将其与 15 秒内紧随的下一条消息标记为同一逻辑组。合并规则本身不执行过滤；发送前由全局 `filter_regex` 命中预警消息，并据此丢弃整个逻辑组，因此后续消息即使只有图片、没有文字或没有 Telegram 遮罩，也会一起过滤。
+<details>
+<summary><b>📦 展开全部全局配置分组明细（调度与队列 · 媒体兜底 · QQ 策略 · 内容安全 · 自动撤回）</b></summary>
+<br>
 
-AI 过滤请求会把消息文字和图片发送到配置的 OpenAI 兼容接口。无论自定义提示词是否声明输出格式，插件都会追加以下约束，并严格校验字段和类型：
+#### A. 调度、队列与熔断
 
-```json
-{"filter": true, "msg": "判断原因"}
-```
+| 配置项 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `qq_send_logical_unit_budget` | `int` | `0` | 每轮最多处理的 QQ 逻辑单元数（单条=1、相册=1），`0` 不限制 |
+| `retention_period` | `int` | `86400` | 待发送队列消息最大保留秒数，超时丢弃 |
+| `send_result_strict_ack` | `bool` | `false` | 开启后仅在发送器明确确认成功时才移出队列 |
+| `pending_retry_base_delay_sec` | `int` | `60` | 失败重试基础退避延迟（秒） |
+| `pending_retry_max_delay_sec` | `int` | `1800` | 失败重试指数退避上限（秒） |
+| `qq_target_fail_fast_consecutive_failures` | `int` | `3` | 同一 QQ 目标连续失败达到该值时，跳过本轮后续发送 |
+| `target_circuit_fail_threshold` | `int` | `3` | 同一目标连续失败触发熔断的阈值 |
+| `target_circuit_cooldown_sec` | `int` | `300` | 目标熔断冷却时间（秒） |
+| `wrong_session_rebuild_enabled` | `bool` | `true` | 遇到 `wrong session ID` 等会话异常时自动清缓存重建一次 |
 
-`filter=true` 表示丢弃消息，`false` 表示允许转发。返回值必须且只能包含 `filter` 和 `msg`；允许模型在 JSON 外包一层 Markdown 代码块，但不接受额外说明、字符串形式的布尔值或缺失字段。接口异常、超时或返回无效 JSON 时采用 fail-open，保留消息。
+#### B. QQ 发送与相册控制
 
-二维码过滤使用本地 `zxing-cpp`，不上传图片即可发现二维码。`全部二维码` 模式最可靠；`风险二维码` 模式只在二维码内容命中风险词时过滤。短链、跳转链接或纯随机 URL 本身不包含风险语义，本地规则无法确认落地页，此时可同时开启 AI 过滤，让视觉模型结合图片文案进行兜底判断。
+| 配置项 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `qq_big_merge_mode` | `string` | `"独立频道"` | 大合并聚合范围：`独立频道` / `混合所有频道` / `关闭` |
+| `qq_big_merge_max_attempts` | `int` | `2` | 大合并遇 `res_id/retcode=1200` 等可重试错误的最大尝试次数（`1` 表示直接降级） |
+| `qq_big_merge_retry_delay` | `float` | `2` | 两次大合并尝试之间的等待秒数（`0` 为立即重试） |
+| `album_settle_seconds` | `int` | `8` | 抓到最新相册尾部后等待几秒再入队，避免半组拆发（`0` 禁用） |
+| `album_lookahead_limit` | `int` | `20` | 批次截断相册时向后补拉同组消息的最大条数 |
+
+#### C. 内容、媒体与失败兜底
+
+| 配置项 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `forward_types` | `list` | 全选 5 类 | 全局允许转发类型：`文字` / `图片` / `视频` / `音频` / `文件` |
+| `max_file_size` | `float` | `0` | 全局除图片外单媒体体积上限（MB），`0` 不限制 |
+| `exclude_text_on_media` | `bool` | `false` | 包含媒体时是否隐藏文本说明（含标题与 `From` 头） |
+| `strip_markdown_links` | `bool` | `false` | 全局剥离 `[文本](链接)` 中的链接部分，仅保留文本 |
+| `filter_spoiler_messages` | `bool` | `false` | 全局跳过带 Telegram 剧透/遮罩标记的消息 |
+| `apk_fallback_mode` | `string` | `"直链优先，失败转压缩包"` | QQ 拒收 APK/XAPK/APKM/APKS 时的策略：`关闭` / `直链` / `压缩包` / `直链优先，失败转压缩包` |
+| `apk_direct_link_base_url` | `string` | `""` | APK 降级为直链时拼接文件名的公网基址（如 `https://files.example.com/apk/`） |
+| `file_direct_link_base_url` | `string` | `""` | 非 APK 文件上传失败时拼接文件名的公网直链基址 |
+
+#### D. 过滤、本地二维码与 AI 视觉审核
+
+| 配置项 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `filter_keywords` | `list` | `[]` | 全局过滤关键词列表 |
+| `filter_regex` | `string` | `#\s*NSFW\b\|(?:NSFW\|前方高能)\s*提前预警` | 全局 Python 正则过滤；配合合并规则时整组丢弃 |
+| `filter_qr_code_images` | `bool` | `false` | 发送前过滤含二维码的图片（相册任一张命中整组跳过） |
+| `qr_filter_enabled` | `bool` | `false` | 启用本地 `zxing-cpp` 二维码内容识别（优先于 AI 执行） |
+| `qr_filter_mode` | `string` | `"风险二维码"` | `风险二维码`（匹配风险词）或 `全部二维码` |
+| `qr_risk_keywords` | `list` | 内置网贷/博彩等词 | 风险模式下对二维码解码文本/URL 做大小写不敏感匹配 |
+| `ai_filter_enabled` | `bool` | `false` | 启用 OpenAI 兼容视觉模型过滤（异常或无效输出时 fail-open 放行） |
+| `ai_filter_base_url` | `string` | `""` | OpenAI 兼容接口基址，例如 `https://api.openai.com/v1` |
+| `ai_filter_allow_private_endpoint` | `bool` | `false` | 仅在使用 Ollama/vLLM 等可信私网模型时开启；默认拒绝 IP 端点 |
+| `ai_filter_api_key` | `string` | `""` | AI API Key（命令查询、Web 回显与日志均会脱敏） |
+| `ai_filter_model` | `string` | `""` | 支持文字与图片输入的视觉模型名 |
+| `ai_filter_prompt` | `string` | 内置内容安全提示词 | 自定义判断准则；插件会始终自动追加 `{"filter": bool, "msg": str}` 严格 JSON 约束 |
+| `ai_filter_timeout` | `int` | `20` | AI 单次请求超时（`1~60` 秒） |
+| `ai_filter_max_calls_per_cycle` | `int` | `5` | 单轮最多调用 AI 的消息数；超限后仍执行本地二维码过滤 |
+| `content_filter_max_image_mb` | `int` | `5` | 内容安全分析（AI 与本地二维码）的单图大小上限（MB） |
+| `monitor_keywords` | `list` | `[]` | 全局监听关键词（命中立即触发发送） |
+| `monitor_regex` | `string` | `""` | 全局监听正则 |
+
+#### E. 定时自动撤回 (`auto_recall`)
+
+| 配置项 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `auto_recall.qq_enabled` | `bool` | `false` | 是否启用 QQ 目标消息发送后自动撤回 |
+| `auto_recall.qq_delay_seconds` | `int` | `120` | QQ 自动撤回延迟秒数（`0` 为立即撤回） |
+| `auto_recall.telegram_enabled` | `bool` | `false` | 是否启用 Telegram 目标消息发送后自动撤回 |
+| `auto_recall.telegram_delay_seconds` | `int` | `120` | Telegram 自动撤回延迟秒数（`0` 为立即撤回） |
+| `auto_recall.max_pending` | `int` | `1000` | 同时保留的待撤回任务上限，超出不再排队 |
+| `auto_recall.on_error` | `string` | `"log"` | 撤回失败策略：`log`（记录日志放弃）或 `retry_once`（瞬态错误重试一次） |
+
+</details>
 
 ---
 
-### 6. 跨环境部署：路径映射
+### 6. 消息合并规则 (`merge_rules`)
+
+用于将不规范频道的“多条关联消息”（例如先发文字预警、再发图片，或版本公告与后续附件）绑定为同一个逻辑组：
+
+| 配置项 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `name` | `string` | `""` | 规则显示名称（留空时自动生成） |
+| `channel` | `string` | - | 应用该规则的来源频道用户名（不带 `@`） |
+| `rule_class` | `string` | `""` | 规则类，目前支持 `KeywordNextNMerge`（命中触发条件后合并后续 N 条） |
+| `params.trigger_keywords` | `list` | `[]` | 触发关键词列表 |
+| `params.trigger_regex` | `string` | `""` | 触发正则表达式 |
+| `params.next_count` | `int` | `2` | 命中后向后关联的消息条数 |
+| `params.time_window_seconds` | `int` | `60` | 等待后续消息的超时窗口（秒） |
+
+> 默认内置一条 `xinjingdaily` 示例规则：命中 `NSFW/前方高能 + 提前预警` 时关联 15 秒内的下一条消息，再由全局 `filter_regex` 命中预警并将整组一并过滤，防止无文字图片漏发。
+
+---
+
+### 7. 跨环境部署：路径映射
 
 > [!IMPORTANT]
-> **何时必须配置路径映射？**
-> 当 AstrBot 与 NapCat **运行在不同文件系统（如不同的 Docker 容器、或者一个是宿主机一个是 Docker）** 中时，必须进行此项配置！
-> 
-> **原因分析**：图片和语音消息通过 Base64 直接传输，不受环境差异影响；但视频、大文件等是下发本地路径让 NapCat 去读取发送的。如果环境不同，NapCat 会因为读取不到宿主机路径而报 `ActionFailed retcode=1200, no such file or directory` 错误。
+> 当 **AstrBot** 与 **QQ 协议端（如 NapCat）** 运行在不同文件系统（例如分别位于不同 Docker 容器，或一个在宿主机、一个在 Docker）时，必须配置路径映射；否则视频、文件等以本地路径传递的媒体会报 `retcode=1200, no such file or directory`。
 
-#### 解决步骤：
-
-1. **挂载插件数据目录**
-   在启动 NapCat 容器时，将 AstrBot 的插件数据目录以**只读**模式挂载进去：
-   - **Docker run 命令**：
-     ```bash
-     -v /path/to/astrbot/data/plugin_data:/plugin_data:ro
-     ```
-   - **Docker Compose 配置**：
-     ```yaml
-     volumes:
-       - /path/to/astrbot/data/plugin_data:/plugin_data:ro
-     ```
-
-2. **在 AstrBot 中设置路径映射**
-   打开 AstrBot WebUI ➔ **配置** ➔ **其他配置** ➔ **平台设置** ➔ **路径映射 (path_mapping)**，添加映射规则（格式为 `<AstrBot侧路径>:<NapCat容器内路径>`）：
-   - **Linux 宿主机**：
-     ```text
-     /path/to/astrbot/data/plugin_data:/plugin_data
-     ```
-   - **Windows 宿主机**（推荐使用正斜杠）：
-     ```text
-     E:/astrbot/data/plugin_data:/plugin_data
-     ```
-
-3. **重启 AstrBot**
-   重启后，插件日志中若出现类似下文的记录，即代表映射配置成功：
-   ```text
-   [QQSender] Path mapping: 'E:\...\xxx.flac' -> '/plugin_data/astrbot_plugin_telegram_forwarder/xxx.flac'
+1. **只读挂载插件数据目录到协议端容器**：
+   ```yaml
+   volumes:
+     - /path/to/astrbot/data/plugin_data:/plugin_data:ro
    ```
+2. **在 AstrBot 中填写 `path_mapping`**：进入 AstrBot WebUI ➔ **配置** ➔ **其他配置** ➔ **平台设置** ➔ **路径映射**，按 `<AstrBot侧路径>:<协议端容器内路径>` 添加（Windows 路径建议用正斜杠，例如 `E:/astrbot/data/plugin_data:/plugin_data`）。
+3. **重启确认**：日志出现 `[QQSender] Path mapping: '...' -> '/plugin_data/...'` 即表示生效。
 
 ---
 
 ## 💡 常见问题
 
-* **Q: 音频链接不显示？**
-  * **A**: 插件会将外链和语音分两条消息发送，请检查消息是否被群管屏蔽。
-* **Q: 大文件发送失败？**
-  * **A**: 请先确认 `forward_types` 和 `max_file_size` 配置，以及目标平台本身的消息限制。QQ 发送会按本地文件大小自动延长等待时间；超时不会自动重复发送，以避免重复消息。
-* **Q: 文件/音频发送报 `ENOENT: no such file or directory, copyfile ...`？**
-  * **A**: 这是 AstrBot 与 NapCat 部署环境不同（如 NapCat 跑在 Docker 中）导致 NapCat 无法访问 AstrBot 侧的文件路径。请参阅上文「[配置说明 → 6. 跨环境部署：路径映射](#6-跨环境部署路径映射)」完成目录挂载与 `path_mapping` 配置。
-* **Q: 数据存放在哪里？**
-  * **A**: 所有登录会话与配置均持久化在 `data/plugin_data/astrbot_plugin_telegram_forwarder/` 目录下，更新插件不会丢失。
+- **Q: 为什么 Telegram 多图相册发到 QQ 变成了合并转发聊天记录，想发成一条普通多图消息怎么办？**
+  - **A**: 将全局配置中的 `forward_config.qq_album_merge` 设为 `false`（可在 Web「转发策略 → QQ 发送」关闭，或发送 `/tg set global qq_album_merge false`）。关闭后，仅含文字与图片的原生相册会直接发成一条普通图文消息；含视频/音频/文件的混合相册仍保持安全拆分。
+- **Q: QQ 官方机器人（`qq_official`）在 Web 端拉不到群列表怎么办？**
+  - **A**: QQ 官方机器人 API 不提供自动拉取群列表接口，也受官方平台限制不支持合并转发节点。请在 Web 控制台「转发关系」手写输入框或配置项 `target_qq_session` 中填入完整会话名：`平台ID:GroupMessage:group_openid`。
+- **Q: 音频链接不显示？**
+  - **A**: 插件会将外链和语音分两条消息发送，请检查外链消息是否被群管或风控拦截。
+- **Q: 大文件发送失败？**
+  - **A**: 请核对 `forward_types`、`max_file_size` 以及目标平台单文件大小限制；QQ 发送会根据文件大小自动延长等待超时，超时不会自动重复发送以避免刷屏。
+- **Q: 文件/音频发送报 `ENOENT: no such file or directory`？**
+  - **A**: 多为 AstrBot 与协议端处于不同容器/文件系统所致，请按「[7. 跨环境部署：路径映射](#7-跨环境部署路径映射)」完成目录挂载与 `path_mapping` 配置。
+- **Q: 更新插件会丢失登录会话和配置吗？**
+  - **A**: 不会。所有会话与队列数据均持久化在 `data/plugin_data/astrbot_plugin_telegram_forwarder/`。
 
 ---
 
 ## ❤️ 支持
 
-* [AstrBot 帮助文档](https://astrbot.app)
-* 如果您在使用中遇到问题，欢迎提交 [Issue](https://github.com/HSJ-BanFan/astrbot_plugin_telegram_forwarder)。
-
----
+- [AstrBot 官方文档](https://astrbot.app)
+- 遇到问题或功能建议，欢迎提交 [Issue](https://github.com/HSJ-BanFan/astrbot_plugin_telegram_forwarder/issues)
 
 <div align="center">
 
-**觉得好用的话，给个 ⭐ Star 吧！**
+**如果这个插件对你有帮助，欢迎点一个 ⭐ Star！**
 
 </div>

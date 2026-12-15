@@ -627,6 +627,7 @@ function bindTargetTopologyInteractions(root, { editable = true, allowOpenChanne
   if (manualQQInput) {
     manualQQInput.addEventListener("keydown", (event) => {
       if (event.key === "Enter") {
+        if (event.isComposing || event.keyCode === 229) return;
         event.preventDefault();
         addManualQQTarget();
       }

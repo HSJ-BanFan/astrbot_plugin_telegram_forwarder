@@ -261,7 +261,7 @@ export function renderCurrentConfig() {
 export async function saveConfig({ quiet = false } = {}) {
   collectCurrentForms({ validate: true });
   const revisions = captureDraftRevisions();
-  const submitted = JSON.parse(JSON.stringify(store.state.config));
+  const submitted = structuredClone(store.state.config);
   const result = await apiRequest("/api/config", "POST", { config: submitted });
   applySavedConfig(result.config, revisions);
   const newToken = result.config?.web_config?.token;
@@ -327,43 +327,6 @@ export async function enterApp() {
   await loadAll();
 }
 
-export function bindCardPhysics(el) {
-  if (!el || !window.gsap) return;
-  if (el.dataset.physicsBound === "true") return;
-  el.dataset.physicsBound = "true";
-
-  el.addEventListener("mouseenter", () => {
-    window.gsap.to(el, {
-      y: -4,
-      boxShadow: "0 22px 48px rgba(45, 118, 166, 0.16)",
-      duration: 0.3,
-      ease: "power2.out"
-    });
-  });
-
-  el.addEventListener("mouseleave", () => {
-    window.gsap.to(el, {
-      y: 0,
-      boxShadow: "var(--shadow)",
-      scale: 1,
-      duration: 0.3,
-      ease: "power2.out"
-    });
-  });
-
-  el.addEventListener("mousedown", () => {
-    window.gsap.to(el, {
-      scale: 0.98,
-      duration: 0.1,
-      ease: "power1.out"
-    });
-  });
-
-  el.addEventListener("mouseup", () => {
-    window.gsap.to(el, {
-      scale: 1,
-      duration: 0.25,
-      ease: "back.out(2)"
-    });
-  });
+export function bindCardPhysics(_el) {
+  // 卡片悬停与按压反馈统一由 CSS :hover / var(--ease-out) 驱动，避免非按钮卡片在点击时产生弹跳抖动。
 }

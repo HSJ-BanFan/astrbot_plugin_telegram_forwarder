@@ -55,8 +55,8 @@ function animateMetricNumber(el, value) {
   const state = { value: prev };
   el._countTween = window.gsap.to(state, {
     value: next,
-    duration: 0.7,
-    ease: "power2.out",
+    duration: 0.4,
+    ease: "power3.out",
     onUpdate: () => {
       el.textContent = String(Math.round(state.value));
     },
@@ -133,7 +133,7 @@ function updateQueueList(container, entries) {
 
   // If container had empty state or empty token, clear it first
   if (container.querySelector(".list-empty") || !container.dataset.hasItems) {
-    container.innerHTML = "";
+    container.replaceChildren();
     container.dataset.hasItems = "true";
   }
 

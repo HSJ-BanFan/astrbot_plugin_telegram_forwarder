@@ -3,18 +3,19 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
     <title>Telegram Forwarder</title>
-    <link rel="stylesheet" href="/assets/style.css?v=bf555d6732" />
-    <script src="/assets/js/gsap.min.js?v=bf555d6732"></script>
+    <link rel="stylesheet" href="/assets/style.css?v=0828a88da0" />
+    <script src="/assets/js/gsap.min.js?v=0828a88da0"></script>
   </head>
   <body>
     <div class="bg-aurora" aria-hidden="true"><i></i><i></i></div>
     <div class="auth-screen" id="authScreen">
       <form class="auth-panel" id="authForm">
-        <div class="auth-logo">TG</div>
+        <div class="auth-logo" aria-hidden="true">TG</div>
         <div>
-          <p class="eyebrow">Web Admin</p>
           <h1>Telegram Forwarder</h1>
+          <p class="auth-subtitle">输入管理 Token 以进入控制台</p>
         </div>
         <label class="field">
           <span>访问 Token</span>
@@ -26,15 +27,16 @@
     </div>
 
     <div class="app-shell" id="appShell" hidden>
+      <a class="skip-link visually-hidden" href="#mainContent">跳转到主内容</a>
       <aside class="sidebar" id="sidebar">
         <div class="sidebar-head">
-          <div class="brand-dot">TG</div>
+          <div class="brand-dot" aria-hidden="true">TG</div>
           <div>
             <strong>Telegram Forwarder</strong>
-            <span id="navSubtitle">Secure Console</span>
+            <span id="navSubtitle">控制台</span>
           </div>
         </div>
-        <nav class="nav-list">
+        <nav class="nav-list" aria-label="主导航">
           <p class="nav-group-label">监控</p>
           <button class="nav-item active" data-section="overview">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-4l-3 9L9 3l-3 9H2" /></svg>
@@ -82,10 +84,9 @@
       </button>
       <div class="sidebar-scrim" id="sidebarScrim"></div>
 
-      <main class="content">
+      <main class="content" id="mainContent" tabindex="-1">
         <header class="topbar">
           <div>
-            <p class="eyebrow">Forwarder Control Plane</p>
             <h1 id="sectionTitle">运行总览</h1>
             <span class="config-dirty-indicator" id="configDirtyIndicator" role="status" hidden>有未保存更改</span>
           </div>
@@ -487,6 +488,6 @@
       </main>
     </div>
 
-    <script src="/assets/app.js?v=bf555d6732" type="module" defer></script>
+    <script src="/assets/app.js?v=0828a88da0" type="module" defer></script>
   </body>
 </html>
