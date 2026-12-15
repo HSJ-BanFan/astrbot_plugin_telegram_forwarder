@@ -321,3 +321,94 @@ class TestSendProcessedBatch:
         )
         send_fn.assert_awaited_once()
         assert send_fn.await_args.kwargs["send_kind"] == "plain"
+
+
+@pytest.mark.parametrize(
+    "enabled,native,nodes,audio,expected",
+    [
+        (True, True, ["Plain", "Image"], False, False),
+        (False, False, ["Plain", "Image"], False, False),
+        (False, True, ["Plain", "Image"], False, True),
+        (False, True, ["Image", "Image"], False, True),
+        (False, True, ["Plain", "Image"], True, False),
+        (False, True, ["Image"], False, False),
+        (False, True, [], False, False),
+        (False, True, ["empty", "empty"], False, False),
+        (False, True, ["empty", "Image"], False, True),
+        (False, True, ["Image", "Video"], False, False),
+        (False, True, ["Image", "Record"], False, False),
+        (False, True, ["Image", "File"], False, False),
+        (False, True, ["Image", "unknown"], False, False),
+    ],
+)
+def test_should_flatten_album_nodes(enabled, native, nodes, audio, expected):
+    import sys
+
+    components = sys.modules["astrbot.api.message_components"]
+
+    m = load_dispatcher_module()
+    batch = _batch(
+        nodes=[
+            []
+            if name == "empty"
+            else [object() if name == "unknown" else getattr(components, name)()]
+            for name in nodes
+        ]
+    )
+    batch.update(is_native_album=native, contains_audio=audio)
+    assert m.should_flatten_album_nodes(batch, album_merge_enabled=enabled) is expected
+    assert m.should_flatten_album_nodes({}, album_merge_enabled=False) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allow_forward_nodes", [True, False])
+@pytest.mark.parametrize("use_log_policy", [True, False])
+async def test_flatten_album_preserves_order_including_fallback(
+    allow_forward_nodes, use_log_policy
+):
+    from astrbot.api.message_components import Image, Plain
+
+    m = load_dispatcher_module()
+    expected = [Plain("caption"), Image(), Image()]
+    batch = _batch(nodes=[expected[:2], expected[2:]])
+    batch["is_native_album"] = True
+    send_fn, merge_fn = AsyncMock(), MagicMock(return_value=True)
+    policy = MagicMock() if use_log_policy else None
+    await m.send_processed_batch(
+        batch_data=batch,
+        unified_msg_origin="umo",
+        self_id=1,
+        node_name="bot",
+        target_session="g1",
+        send_message_fn=send_fn,
+        map_path=lambda p: p,
+        should_merge=merge_fn,
+        allow_forward_nodes=allow_forward_nodes,
+        album_merge_enabled=False,
+        log_policy=policy,
+    )
+    send_fn.assert_awaited_once()
+    assert send_fn.await_args.kwargs == {"send_kind": "plain"}
+    assert send_fn.await_args.args[1].chain == expected
+    merge_fn.assert_not_called()
+    if policy:
+        policy.log_target_summary.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_non_native_batch_still_merges_when_toggle_disabled():
+    m = load_dispatcher_module()
+    send_fn = AsyncMock()
+    await m.send_processed_batch(
+        batch_data=_batch(nodes=[[_plain_component()], [_plain_component()]]),
+        unified_msg_origin="umo",
+        self_id=1,
+        node_name="bot",
+        target_session="g1",
+        send_message_fn=send_fn,
+        map_path=lambda p: p,
+        should_merge=lambda bd: True,
+        album_merge_enabled=False,
+    )
+    send_fn.assert_awaited_once()
+    assert send_fn.await_args.kwargs["send_kind"] == "album_merge"

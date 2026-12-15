@@ -421,6 +421,33 @@ class TestPluginCommandsDebug:
 
 class TestPluginCommandsClearQueue:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "token,expected",
+        [("false", False), ("true", True), ("关闭", False), ("开启", True)],
+    )
+    async def test_set_global_album_merge(self, token, expected):
+        commands = make_commands(qq_sender=FakeQQSender())
+        commands.config["forward_config"] = {}
+        commands.context._star_manager.reload = AsyncMock(return_value=(True, None))
+        results = [
+            result
+            async for result in commands.set_config(
+                make_event(), f"global qq_album_merge {token}"
+            )
+        ]
+        assert commands.config["forward_config"]["qq_album_merge"] is expected
+        commands.config.save_config.assert_called_once()
+        assert "qq_album_merge" in results[0]
+
+    @pytest.mark.asyncio
+    async def test_global_album_merge_help(self):
+        commands = make_commands(qq_sender=FakeQQSender())
+        results = [
+            result async for result in commands.set_config(make_event(), "global")
+        ]
+        assert "qq_album_merge" in "\n".join(results)
+
+    @pytest.mark.asyncio
     async def test_clear_queue_reports_channel_config_without_username(self) -> None:
         commands_module = load_commands_module()
         storage = SimpleNamespace(

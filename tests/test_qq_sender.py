@@ -1,6 +1,7 @@
 """QQSender 辅助行为测试。"""
 
 import asyncio
+import builtins
 import importlib.util
 import shutil
 import sys
@@ -21,6 +22,180 @@ SENDMSG_RESULT_ZERO_MESSAGE = (
     '    "errMsg": ""\n'
     "}\n"
 )
+
+
+@pytest.mark.parametrize(
+    "ids,marker,expected",
+    [
+        ([], None, False),
+        ([42], None, False),
+        ([42, 42], None, True),
+        ([42, 43], None, False),
+        ([None, None], None, False),
+        ([42, None], None, False),
+        ([True, True], None, False),
+        ([False, False], None, False),
+        (["", ""], None, False),
+        (["album", "album"], None, True),
+        ([42, 42], "_merge_group_id", False),
+        ([42, 42], "_merge_rule_class", False),
+    ],
+)
+def test_native_album_detection(qq_module, ids, marker, expected):
+    messages = [SimpleNamespace(grouped_id=grouped_id) for grouped_id in ids]
+    if marker:
+        setattr(messages[-1], marker, "rule")
+    detect = qq_module.build_processed_batches.__globals__["is_native_telegram_album"]
+    assert detect(messages) is expected
+    assert detect([SimpleNamespace(), SimpleNamespace()]) is False
+
+
+@pytest.mark.parametrize(
+    "config,expected",
+    [({}, True), ({"qq_album_merge": None}, True)]
+    + [
+        ({"qq_album_merge": value}, False)
+        for value in (
+            False,
+            0,
+            [],
+            "false",
+            "  FALSE  ",
+            "0",
+            "no",
+            "n",
+            "off",
+            "关闭",
+            "关",
+            "否",
+        )
+    ]
+    + [
+        ({"qq_album_merge": value}, True)
+        for value in (
+            True,
+            1,
+            [1],
+            "true",
+            "1",
+            "yes",
+            "y",
+            "on",
+            "开启",
+            "开",
+            "是",
+            "unknown",
+            "",
+        )
+    ],
+)
+def test_album_merge_config_resolution(qq_module, config, expected):
+    assert qq_module.resolve_album_merge_enabled(config) is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "forward_cfg,grouped_id,exclude_text,second_media,expected_kinds,expected_types",
+    [
+        ({}, 42, False, "image", ["album_merge"], ["Nodes"]),
+        (
+            {"qq_album_merge": False},
+            42,
+            False,
+            "image",
+            ["plain"],
+            ["Plain", "Image", "Image"],
+        ),
+        ({"qq_album_merge": False}, 42, True, "image", ["plain"], ["Image", "Image"]),
+        ({"qq_album_merge": False}, None, False, "image", ["album_merge"], ["Nodes"]),
+        (
+            {"qq_album_merge": False},
+            42,
+            False,
+            "video",
+            ["plain", "special_media"],
+            ["Plain", "Image", "Video"],
+        ),
+    ],
+)
+async def test_sender_album_toggle_end_to_end(
+    sender,
+    qq_module,
+    monkeypatch,
+    forward_cfg,
+    grouped_id,
+    exclude_text,
+    second_media,
+    expected_kinds,
+    expected_types,
+):
+    sender.config = {
+        "target_qq_session": ["mock:GroupMessage:123"],
+        "forward_config": forward_cfg,
+    }
+    sender._bootstrap_qq_runtime = AsyncMock()
+    sender._resolve_bot_send_identity = AsyncMock(return_value=(1, "bot"))
+    sender._prefetch_reply_previews = AsyncMock(return_value={})
+    sender.downloader.download_media = AsyncMock(
+        side_effect=[["one.png"], ["two.mp4" if second_media == "video" else "two.png"]]
+    )
+    sender._send_with_timeout = AsyncMock(return_value=["42"])
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    messages = [
+        SimpleNamespace(id=1, grouped_id=grouped_id, text="caption"),
+        SimpleNamespace(id=2, grouped_id=grouped_id, text=""),
+    ]
+    summary = await sender.send(
+        [messages], "demo", effective_cfg={"exclude_text_on_media": exclude_text}
+    )
+    calls = sender._send_with_timeout.await_args_list
+    assert [call.kwargs["send_kind"] for call in calls] == expected_kinds
+    assert [
+        type(c).__name__ for call in calls for c in call.args[1].chain
+    ] == expected_types
+    assert summary.acked_batch_indexes == (0,)
+    if expected_types == ["Plain", "Image", "Image"]:
+        assert "caption" in calls[0].args[1].chain[0].text
+        assert [c.value for c in calls[0].args[1].chain[1:]] == ["one.png", "two.png"]
+
+
+@pytest.mark.asyncio
+async def test_flattened_album_registers_one_real_recall_receipt(
+    sender, qq_module, monkeypatch
+):
+    sender.config = {
+        "target_qq_session": ["mock:GroupMessage:123"],
+        "forward_config": {
+            "qq_album_merge": False,
+            "auto_recall": {"qq_enabled": True, "qq_delay_seconds": 60},
+        },
+    }
+    sender.bot = SimpleNamespace(
+        call_action=AsyncMock(
+            return_value={"status": "ok", "retcode": 0, "data": {"message_id": 42}}
+        )
+    )
+    sender._bootstrap_qq_runtime = AsyncMock()
+    sender._resolve_bot_send_identity = AsyncMock(return_value=(1, "bot"))
+    sender._prefetch_reply_previews = AsyncMock(return_value={})
+    sender.downloader.download_media = AsyncMock(side_effect=[["one.png"], ["two.png"]])
+    sender.recall_registry.schedule = MagicMock()
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    messages = [
+        SimpleNamespace(id=1, grouped_id=42, text="caption"),
+        SimpleNamespace(id=2, grouped_id=42, text=""),
+    ]
+    summary = await sender.send([messages], "demo")
+    assert summary.acked_batch_indexes == (0,)
+    sender.bot.call_action.assert_awaited_once()
+    assert sender.bot.call_action.await_args.args == ("send_group_msg",)
+    sender.recall_registry.schedule.assert_called_once()
+    receipt = sender.recall_registry.schedule.call_args.args[2]
+    assert receipt.message_id == "42"
+    assert receipt.kind == "plain"
+    assert receipt.source_channel == "demo"
+
+
 SENDMSG_RESULT_ZERO_RESULT = {
     "status": "failed",
     "retcode": 1200,
@@ -28,6 +203,25 @@ SENDMSG_RESULT_ZERO_RESULT = {
     "message": SENDMSG_RESULT_ZERO_MESSAGE,
     "wording": SENDMSG_RESULT_ZERO_MESSAGE,
 }
+
+
+def test_processed_batch_imports_without_typing_not_required(monkeypatch):
+    original_import = builtins.__import__
+
+    def python310_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "typing" and "NotRequired" in fromlist:
+            raise ImportError("typing.NotRequired is unavailable on Python 3.10")
+        return original_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", python310_import)
+    qq_module = plugin_conftest.load_qq_module()
+    assert qq_module.ProcessedBatchData.__required_keys__ == {
+        "batch_index",
+        "nodes_data",
+        "local_files",
+        "contains_audio",
+    }
+    assert qq_module.ProcessedBatchData.__optional_keys__ == {"is_native_album"}
 
 
 class FakeActionFailed(Exception):
@@ -3421,4 +3615,5 @@ class TestProcessedBatchType:
             "nodes_data": [[plain]],
             "local_files": ["/tmp/file.txt"],
             "contains_audio": False,
+            "is_native_album": False,
         }

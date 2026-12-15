@@ -959,6 +959,10 @@ class PluginCommands:
                 ("send_interval", "从待发队列实际发送的间隔（秒，默认60）"),
                 ("batch_size_limit", "单次发送最多几条消息（建议1~20，默认3）"),
                 ("qq_merge_threshold", "QQ 合并转发阈值（≥此值打包合并，≤1=永不合并）"),
+                (
+                    "qq_album_merge",
+                    "QQ 原生图文相册合并转发（默认开启，关闭时发成一条普通消息；规则合并与特殊媒体不受影响）",
+                ),
                 ("retention_period", "待发消息最长保留时间（秒，超期丢弃，默认86400）"),
                 ("max_file_size", "非图片媒体大小上限（MB，0=不限制）"),
                 (
@@ -1082,6 +1086,7 @@ class PluginCommands:
                 "send_interval": "数字（秒），例如 60",
                 "batch_size_limit": "数字（建议1~20），例如 5",
                 "qq_merge_threshold": "数字（≤1不合并），例如 8",
+                "qq_album_merge": "true / false / 开启 / 关闭",
                 "retention_period": "秒数，例如 86400",
                 "max_file_size": "MB（0=不限），例如 50",
                 "exclude_text_on_media": "true / false / 开启 / 关闭",
@@ -1483,6 +1488,9 @@ class PluginCommands:
             "msg_limit": int,
             "send_interval": int,
             "qq_merge_threshold": int,
+            "qq_album_merge": lambda v: (
+                v.lower() in ("true", "1", "yes", "y", "on", "开启", "开", "是")
+            ),
             "batch_size_limit": int,
             "retention_period": int,
             "max_file_size": float,

@@ -18,7 +18,7 @@ from astrbot.api.event import MessageChain
 from astrbot.api.message_components import File, Node, Nodes, Record, Video
 
 from .qq_batch_builder import ProcessedBatchData
-from .qq_media import _patch_file_to_dict
+from .qq_media import _patch_file_to_dict, should_flatten_album_nodes
 from .qq_types import SendMessageFn
 
 PROBABLE_DELIVERY_ERROR_TYPES = {"sendmsg_confirmation_timeout"}
@@ -280,7 +280,9 @@ async def dispatch_processed_batches_to_targets(
                             await asyncio.sleep(chunk_delay)
                         continue
 
-                    big_merge_outcome = "pending"  # pending | success | probable_delivery | failed
+                    big_merge_outcome = (
+                        "pending"  # pending | success | probable_delivery | failed
+                    )
                     last_big_merge_error: Exception | None = None
                     last_big_merge_error_type = "send_failed"
                     attempts_used = 0
@@ -396,9 +398,7 @@ async def dispatch_processed_batches_to_targets(
                         has_more_fallback_batches = (
                             fallback_pos < len(chunk_send_batches) - 1
                         )
-                        if target_session in target_successes.get(
-                            batch_index, set()
-                        ):
+                        if target_session in target_successes.get(batch_index, set()):
                             continue
                         try:
                             await send_processed_batch_fn(
@@ -534,6 +534,7 @@ async def send_processed_batch(
     map_path: Callable[[str], str],
     should_merge: Callable[[ProcessedBatchData], bool],
     allow_forward_nodes: bool = True,
+    album_merge_enabled: bool = True,
     handle_file_send_failure: Callable[
         [File, Exception, ProcessedBatchData, str, str], Awaitable[bool]
     ]
@@ -605,6 +606,19 @@ async def send_processed_batch(
             return False
 
     all_nodes_data = batch_data["nodes_data"]
+    if should_flatten_album_nodes(batch_data, album_merge_enabled=album_merge_enabled):
+        message_chain = MessageChain()
+        for node_components in all_nodes_data:
+            message_chain.chain.extend(node_components)
+        await send_message_fn(unified_msg_origin, message_chain, send_kind="plain")
+        label = f"单条普通消息 (相册拍平 {len(all_nodes_data)} 节点)"
+        if log_policy is not None:
+            log_policy.log_target_summary(
+                node_name=node_name, target=target_session, label=label
+            )
+        else:
+            logger.info(f"[QQSender] {node_name} -> {target_session}: {label}")
+        return
     if allow_forward_nodes and should_merge(batch_data):
         message_chain = MessageChain()
         nodes_list = [
