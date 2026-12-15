@@ -1,6 +1,7 @@
 """QQSender 辅助行为测试。"""
 
 import asyncio
+import builtins
 import importlib.util
 import shutil
 import sys
@@ -202,6 +203,25 @@ SENDMSG_RESULT_ZERO_RESULT = {
     "message": SENDMSG_RESULT_ZERO_MESSAGE,
     "wording": SENDMSG_RESULT_ZERO_MESSAGE,
 }
+
+
+def test_processed_batch_imports_without_typing_not_required(monkeypatch):
+    original_import = builtins.__import__
+
+    def python310_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "typing" and "NotRequired" in fromlist:
+            raise ImportError("typing.NotRequired is unavailable on Python 3.10")
+        return original_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", python310_import)
+    qq_module = plugin_conftest.load_qq_module()
+    assert qq_module.ProcessedBatchData.__required_keys__ == {
+        "batch_index",
+        "nodes_data",
+        "local_files",
+        "contains_audio",
+    }
+    assert qq_module.ProcessedBatchData.__optional_keys__ == {"is_native_album"}
 
 
 class FakeActionFailed(Exception):

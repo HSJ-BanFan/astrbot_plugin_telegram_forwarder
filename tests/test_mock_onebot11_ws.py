@@ -5,6 +5,7 @@ import importlib.util
 import json
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,43 @@ def load_mock():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_at", [1, 2])
+async def test_self_test_records_early_send_failure(monkeypatch, capsys, fail_at):
+    module = load_mock()
+    original_host = module.synthetic_host
+    attempts = 0
+
+    @contextmanager
+    def failing_host():
+        with original_host() as sender_class:
+
+            class FailingSender(sender_class):
+                async def send(self, *args, **kwargs):
+                    nonlocal attempts
+                    attempts += 1
+                    if attempts == fail_at:
+                        return await self.context.send_message("mock", None)
+                    return await super().send(*args, **kwargs)
+
+            yield FailingSender
+
+    monkeypatch.setattr(module, "synthetic_host", failing_host)
+    results = await module.self_test()
+    assert len(results) == 4
+    failed = results[fail_at - 1]
+    assert failed["ok"] is False
+    assert failed["actions"] == []
+    assert failed["segments"] == []
+    assert failed["error"] == "Self-test must use real WebSocket OneBot transport"
+    assert all(
+        result["ok"] for index, result in enumerate(results) if index != fail_at - 1
+    )
+    summary = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert summary["ok"] is False
+    assert summary["scenarios"] == results
 
 
 def test_self_test_cli_captures_all_four_scenarios(tmp_path):

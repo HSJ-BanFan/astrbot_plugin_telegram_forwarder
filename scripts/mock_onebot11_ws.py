@@ -444,11 +444,6 @@ async def self_test(out: str | None = None) -> list[dict]:
                 tempfile.TemporaryDirectory(prefix="mock-onebot-") as directory,
             ):
                 media_dir = Path(directory)
-                for name in ("one.png", "two.png"):
-                    (media_dir / name).write_bytes(minimal_png())
-                (media_dir / "two.mp4").write_bytes(
-                    struct.pack(">I4s4sI4s", 20, b"ftyp", b"isom", 0, b"isom")
-                )
 
                 class Downloader:
                     client = None
@@ -500,6 +495,8 @@ async def self_test(out: str | None = None) -> list[dict]:
                             id=2, text="", grouped_id=grouped_id, local_name=second_file
                         ),
                     ]
+                    packets: list[dict] = []
+                    actions: list[str] = []
                     try:
                         summary = await sender.send([messages], "synthetic")
                         packets = [

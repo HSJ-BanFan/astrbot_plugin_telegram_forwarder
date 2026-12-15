@@ -7,7 +7,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, NotRequired, TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
 from telethon.tl.types import Message
 
@@ -26,7 +26,16 @@ if TYPE_CHECKING:
     from .qq import QQSender
 
 
-class ProcessedBatchData(TypedDict):
+class _ProcessedBatchDataRequired(TypedDict):
+    """QQ 批次数据中既有的必填字段。"""
+
+    batch_index: int
+    nodes_data: list[list[BaseMessageComponent]]
+    local_files: list[str]
+    contains_audio: bool
+
+
+class ProcessedBatchData(_ProcessedBatchDataRequired, total=False):
     """分发阶段可直接消费的批次数据结构。
 
     这是 `QQSender` 各子模块之间共享的稳定中间表示：
@@ -36,11 +45,7 @@ class ProcessedBatchData(TypedDict):
     - `contains_audio`：是否包含需要特殊发送顺序处理的音频
     """
 
-    batch_index: int
-    nodes_data: list[list[BaseMessageComponent]]
-    local_files: list[str]
-    contains_audio: bool
-    is_native_album: NotRequired[bool]
+    is_native_album: bool
 
 
 @dataclass(frozen=True)

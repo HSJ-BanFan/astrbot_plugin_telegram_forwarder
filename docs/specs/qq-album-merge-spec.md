@@ -40,7 +40,8 @@ core/forwarder.py 的 pending 队列会将 _merge_group_id or m.grouped_id 写�
 但发送阶段重新拉取的 Telethon 消息保留的是原生 msg.grouped_id。原生相册可被识别，
 规则合并的普通消息（原生 ID 缺失或不同）不会被识别成相册。
 
-ProcessedBatchData 新增 is_native_album: NotRequired[bool]，兼容既有未传字段的字典。
+ProcessedBatchData 继承包含既有必填字段的 _ProcessedBatchDataRequired，
+以 total=False 声明可选字段 is_native_album: bool，兼容既有未传字段的字典与 Python 3.10。
 ProcessedBatch 新增 is_native_album: bool = False，as_batch_data() 输出该字段。
 build_processed_batches() 对每个原始 msgs 调用识别函数，将结果写入批次。
 
@@ -203,8 +204,8 @@ Ctrl+C 关闭连接及后台心跳；工具不会替用户修改真实 AstrBot �
 ## 4. 环境、约束与交付
 
 使用协调者提供的项目虚拟环境 Python（已包含 pytest、aiohttp 等依赖），
-在 Windows runner 上传入 -B -X utf8。任务环境要求 Python 3.12+，
-不修改仓库现有兼容基线。Ruff 沿用行宽 120，全异步业务路径不引入 requests。
+在 Windows runner 上传入 -B -X utf8。本次验证环境使用 Python 3.12，
+仓库继续支持 Python 3.10+。Ruff 沿用行宽 120，全异步业务路径不引入 requests。
 
 不修改 CLAUDE.md；不手改 pages/dashboard/；不向远端 push 或创建 PR。
 将所有改动在当前特性分支提交为 Conventional Commit，交协调者审查。
