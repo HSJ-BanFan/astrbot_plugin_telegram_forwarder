@@ -2,7 +2,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="resources/img/logo/preview-dark.png">
-  <img src="resources/img/logo/preview-light.png" width="210" alt="AstrBot Telegram Forwarder Logo">
+  <img src="resources/img/logo/preview-light.png" width="860" alt="电报搬运工 (AstrBot Telegram Forwarder) 产品封面">
 </picture>
 
 # ✈️ 电报搬运工
@@ -104,38 +104,9 @@ flowchart LR
 
 ## 🚀 效果预览
 
-### Web 管理控制台
-
-<table>
-  <tr>
-    <td width="50%">
-      <img src="resources/img/web-overview.png" alt="运行总览与实时队列控制" />
-      <p align="center"><b>运行总览</b>：连接状态、发送统计、队列分布与手动抓取/暂停控制</p>
-    </td>
-    <td width="50%">
-      <img src="resources/img/web-topology.png" alt="转发关系工作台与连线拓扑" />
-      <p align="center"><b>转发关系工作台</b>：可视化拖拽配置 Telegram 频道与 QQ 群映射关系</p>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%">
-      <img src="resources/img/web-qq-strategy.png" alt="QQ 发送策略与相册合并开关" />
-      <p align="center"><b>QQ 发送策略</b>：集中管理相册合并开关、大合并、媒体兜底与熔断阈值</p>
-    </td>
-    <td width="50%">
-      <img src="resources/img/web-merge-rules.png" alt="消息合并规则配置" />
-      <p align="center"><b>合并规则</b>：可视化编排 KeywordNextNMerge 规则与时间窗口</p>
-    </td>
-  </tr>
-</table>
-
-<details>
-<summary><b>💬 查看 QQ 群实际转发消息效果示例</b></summary>
-<br>
 <p align="center">
-  <img src="resources/img/preview.png" alt="QQ 群消息转发效果预览" width="760" />
+  <img src="resources/img/preview.png" alt="QQ 群实际转发消息效果预览" width="760" />
 </p>
-</details>
 
 ---
 
