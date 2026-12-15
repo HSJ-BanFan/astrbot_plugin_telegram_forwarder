@@ -306,6 +306,12 @@
                 "default": 2,
                 "hint": "两次大合并尝试之间的等待秒数。瞬时协议抖动时可给 QQ 端喘息；0 表示立即重试"
             },
+            "qq_album_merge": {
+                "description": "QQ 相册合并转发",
+                "type": "bool",
+                "default": true,
+                "hint": "开启（默认）：Telegram 原生多图相册转发到 QQ 时打包为合并转发消息；关闭：仅含文字和图片的 Telegram 原生相册（同一 grouped_id）拍平为一条普通图文消息发送，含视频/音频/文件的相册与合并规则批次不受影响"
+            },
             "use_channel_title": {
                 "type": "bool",
                 "default": true,

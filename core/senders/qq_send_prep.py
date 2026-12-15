@@ -53,6 +53,23 @@ def resolve_text_processing_options(
     return bool(strip_links), bool(exclude_text_on_media)
 
 
+def resolve_album_merge_enabled(forward_cfg: Mapping[str, object]) -> bool:
+    """解析 QQ 原生相册合并开关，缺失或无法识别时保持默认开启。"""
+    raw = forward_cfg.get("qq_album_merge")
+    if raw is None:
+        return True
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        value = raw.strip().lower()
+        if value in {"false", "0", "no", "n", "off", "关闭", "关", "否"}:
+            return False
+        if value in {"true", "1", "yes", "y", "on", "开启", "开", "是"}:
+            return True
+        return True
+    return bool(raw)
+
+
 def resolve_qq_targets(
     config: Mapping[str, object], effective_cfg: Mapping[str, object]
 ) -> object:

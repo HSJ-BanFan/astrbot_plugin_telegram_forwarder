@@ -56,6 +56,7 @@ from .qq_send_prep import (
     flatten_batches,
     normalize_qq_targets,
     positive_int,
+    resolve_album_merge_enabled,
     resolve_qq_targets,
     resolve_send_limits,
     resolve_text_processing_options,
@@ -399,6 +400,7 @@ class QQSender:
         target_session: str,
         allow_forward_nodes: bool = True,
         source_channel: str = "",
+        album_merge_enabled: bool = True,
     ) -> None:
         send_message_with_source = self._send_with_source(source_channel)
         handle_file_send_failure_with_source = partial(
@@ -416,6 +418,7 @@ class QQSender:
             map_path=self._map_path,
             should_merge=self._should_merge_batch_nodes,
             allow_forward_nodes=allow_forward_nodes,
+            album_merge_enabled=album_merge_enabled,
             handle_file_send_failure=handle_file_send_failure_with_source,
             log_policy=self._log_policy,
         )
@@ -696,6 +699,7 @@ class QQSender:
             )
 
         forward_cfg = self.config.get("forward_config", {})
+        album_merge_enabled = resolve_album_merge_enabled(forward_cfg)
         qq_merge_threshold = forward_cfg.get("qq_merge_threshold", 0)
         (
             fail_fast_limit,
@@ -759,6 +763,7 @@ class QQSender:
         send_processed_batch_with_source = partial(
             self._send_processed_batch,
             source_channel=src_channel,
+            album_merge_enabled=album_merge_enabled,
         )
         send_message_with_source = self._send_with_source(src_channel)
         try:

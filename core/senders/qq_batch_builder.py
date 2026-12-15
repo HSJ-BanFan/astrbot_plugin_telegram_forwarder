@@ -5,8 +5,9 @@
 这样发送器后续只需要关心“怎么发”，而不必重复处理“怎么组装”。
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 from telethon.tl.types import Message
 
@@ -39,6 +40,7 @@ class ProcessedBatchData(TypedDict):
     nodes_data: list[list[BaseMessageComponent]]
     local_files: list[str]
     contains_audio: bool
+    is_native_album: NotRequired[bool]
 
 
 @dataclass(frozen=True)
@@ -53,6 +55,7 @@ class ProcessedBatch:
     nodes_data: list[list[BaseMessageComponent]]
     local_files: list[str]
     contains_audio: bool
+    is_native_album: bool = False
 
     def as_batch_data(self) -> ProcessedBatchData:
         """转换为现有 QQSender 分发流程继续使用的字典结构。"""
@@ -61,6 +64,7 @@ class ProcessedBatch:
             "nodes_data": self.nodes_data,
             "local_files": self.local_files,
             "contains_audio": self.contains_audio,
+            "is_native_album": self.is_native_album,
         }
 
 
@@ -74,6 +78,23 @@ class BuildBatchesResult:
 
     processed_batches: list[ProcessedBatchData]
     target_failures: dict[int, str] = field(default_factory=dict)
+
+
+def is_native_telegram_album(msgs: Sequence[object]) -> bool:
+    """识别共享原生 grouped_id 的多条消息，排除规则合并批次。"""
+    if len(msgs) <= 1:
+        return False
+    grouped_ids = []
+    for msg in msgs:
+        if getattr(msg, "_merge_rule_class", None) or getattr(
+            msg, "_merge_group_id", None
+        ):
+            return False
+        grouped_id = getattr(msg, "grouped_id", None)
+        if grouped_id is None or isinstance(grouped_id, bool) or grouped_id == "":
+            return False
+        grouped_ids.append(grouped_id)
+    return all(grouped_id == grouped_ids[0] for grouped_id in grouped_ids)
 
 
 def message_expects_downloadable_media(msg: Message) -> bool:
@@ -254,6 +275,7 @@ async def build_processed_batches(
                         nodes_data=all_nodes_data,
                         local_files=all_local_files,
                         contains_audio=sender._batch_contains_audio(all_nodes_data),
+                        is_native_album=is_native_telegram_album(msgs),
                     ).as_batch_data()
                 )
             else:

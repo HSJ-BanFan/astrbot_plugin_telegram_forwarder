@@ -30,6 +30,7 @@ export const FORWARD_GROUPS = [
     label: "QQ 发送",
     fields: [
       { key: "qq_merge_threshold", label: "QQ 大合并阈值", type: "int", defaultValue: 0 },
+      { key: "qq_album_merge", label: "QQ 相册合并转发", type: "bool", defaultValue: true },
       { key: "album_settle_seconds", label: "相册等待完整", type: "int", suffix: "秒", defaultValue: 8 },
       { key: "album_lookahead_limit", label: "相册补拉上限", type: "int", defaultValue: 20 },
       {

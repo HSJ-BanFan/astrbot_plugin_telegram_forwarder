@@ -9,6 +9,12 @@ def load_schema():
     return json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
 
 
+def test_qq_album_merge_defaults_to_enabled():
+    field = load_schema()["forward_config"]["items"]["qq_album_merge"]
+    assert field["type"] == "bool"
+    assert field["default"] is True
+
+
 def test_default_filter_regex_catches_nsfw_warning_without_broad_false_positive():
     schema = load_schema()
     pattern = schema["forward_config"]["items"]["filter_regex"]["default"]

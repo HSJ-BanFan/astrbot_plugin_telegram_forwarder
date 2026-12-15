@@ -364,6 +364,21 @@ def batch_contains_audio(nodes_data: list[list[object]]) -> bool:
     )
 
 
+def should_flatten_album_nodes(
+    batch_data: ProcessedBatchData, *, album_merge_enabled: bool
+) -> bool:
+    """关闭相册合并时，仅拍平多节点、纯图文的 Telegram 原生相册。"""
+    if album_merge_enabled or not batch_data.get("is_native_album", False):
+        return False
+    nodes_data = batch_data.get("nodes_data", [])
+    if len(nodes_data) <= 1 or batch_data.get("contains_audio", False):
+        return False
+    components = [component for node in nodes_data for component in node]
+    return bool(components) and all(
+        isinstance(component, (Plain, Image)) for component in components
+    )
+
+
 def should_merge_batch_nodes(batch_data: ProcessedBatchData) -> bool:
     """判断一个批次是否适合按合并转发节点发送。
 
