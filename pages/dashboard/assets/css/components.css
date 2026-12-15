@@ -7,19 +7,21 @@
   padding: 0 16px;
   font-weight: 700;
   white-space: nowrap;
-  transition: transform 0.18s ease, box-shadow 0.18s ease, background 0.18s ease, color 0.18s ease, border-color 0.18s ease;
+  transition: transform 0.16s var(--ease-out), box-shadow 0.18s var(--ease-out), background-color 0.18s var(--ease-out), color 0.18s var(--ease-out), border-color 0.18s var(--ease-out);
 }
 
 .btn-primary {
   color: #ffffff;
   background: linear-gradient(135deg, var(--primary), var(--accent));
-  box-shadow: 0 10px 24px rgba(34, 158, 217, 0.28);
+  box-shadow: 0 8px 22px rgba(34, 158, 217, 0.25);
 }
 
-.btn-primary:hover {
-  background: linear-gradient(135deg, var(--primary-strong), var(--accent-strong));
-  transform: translateY(-1px);
-  box-shadow: 0 14px 32px rgba(34, 158, 217, 0.34);
+@media (hover: hover) {
+  .btn-primary:hover {
+    background: linear-gradient(135deg, var(--primary-strong), var(--accent-strong));
+    transform: translateY(-1px);
+    box-shadow: 0 12px 28px rgba(34, 158, 217, 0.32);
+  }
 }
 
 .btn-soft {
@@ -89,9 +91,9 @@
   position: relative;
   background: var(--panel);
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: 14px;
   box-shadow: var(--shadow);
-  transition: background 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease, color 0.2s ease, transform 0.2s ease;
+  transition: background-color 0.2s var(--ease-out), border-color 0.2s var(--ease-out), box-shadow 0.2s var(--ease-out), transform 0.2s var(--ease-out);
 }
 
 .panel,
@@ -101,12 +103,14 @@
   min-width: 0;
 }
 
-.metric-card:hover,
-.channel-card:hover,
-.step-card:hover {
-  border-color: var(--border-glow-active);
-  box-shadow: var(--shadow), 0 0 0 1px rgba(34, 158, 217, 0.1);
-  transform: translateY(-2px);
+@media (hover: hover) {
+  .metric-card:hover,
+  .channel-card:hover,
+  .step-card:hover {
+    border-color: var(--border-glow-active);
+    box-shadow: var(--shadow), 0 0 0 1px rgba(34, 158, 217, 0.08);
+    transform: translateY(-2px);
+  }
 }
 
 .metric-card {
@@ -192,7 +196,7 @@
   color: var(--ink);
   font-size: 24px;
   line-height: 1.18;
-  font-family: "Space Grotesk", "DM Sans", Inter, ui-sans-serif, system-ui, sans-serif;
+  font-family: "DM Sans", "PingFang SC", ui-sans-serif, system-ui, sans-serif;
   font-variant-numeric: tabular-nums;
 }
 
@@ -280,7 +284,7 @@
   color: var(--ink);
   font-size: 22px;
   line-height: 1.15;
-  font-family: "Space Grotesk", "DM Sans", Inter, ui-sans-serif, system-ui, sans-serif;
+  font-family: "DM Sans", "PingFang SC", ui-sans-serif, system-ui, sans-serif;
   font-variant-numeric: tabular-nums;
 }
 
@@ -325,23 +329,10 @@
 }
 
 .panel-head h2 {
-  position: relative;
   margin: 0;
-  padding-left: 13px;
-  font-size: 19px;
-}
-
-/* 渐变锚点条：给每个面板标题一个统一的视觉起点，提升扫读节奏 */
-.panel-head h2::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 50%;
-  width: 4px;
-  height: 17px;
-  border-radius: 99px;
-  background: linear-gradient(180deg, var(--primary), var(--accent));
-  transform: translateY(-50%);
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
 }
 
 .panel-head p {
@@ -572,7 +563,6 @@
   border: 1px solid var(--line);
   border-radius: 10px;
   background: var(--inset-soft);
-  scrollbar-width: thin;
 }
 
 .topology-manual-target {
@@ -664,7 +654,6 @@
   border: 1px solid var(--line);
   border-radius: 10px;
   background: var(--inset-soft);
-  scrollbar-width: thin;
 }
 
 .target-topology:not(.topology-readonly) .topology-canvas {
@@ -688,12 +677,11 @@
   height: var(--topology-height);
   min-height: 260px;
   overflow: hidden;
-  /* 拓扑画布保留工程网格感，但换成淡蓝栅格 + 浅底 */
+  /* 拓扑节点画布点阵底纹 */
   background:
-    linear-gradient(rgba(56, 189, 248, 0.08) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(56, 189, 248, 0.07) 1px, transparent 1px),
+    radial-gradient(var(--grid-dot) 1px, transparent 1px),
     var(--inset);
-  background-size: 40px 40px, 40px 40px, 100% 100%;
+  background-size: 24px 24px, 100% 100%;
   transition: border-color 0.18s ease, background 0.18s ease;
 }
 
@@ -736,9 +724,8 @@
 
 .topology-lines > path {
   fill: none;
-  /* 静默线用淡灰，让活跃的蓝线从浅底里跳出来 */
-  stroke: rgba(100, 116, 139, 0.45);
-  stroke-width: 1;
+  stroke: var(--topology-edge-idle);
+  stroke-width: 1.1;
   stroke-dasharray: 4 4;
   opacity: 0.9;
   vector-effect: non-scaling-stroke;
@@ -804,7 +791,7 @@
 
 .topology-node.active {
   border-color: var(--border-glow-active);
-  box-shadow: 0 0 0 1px rgba(34, 158, 217, 0.2), 0 0 22px rgba(34, 158, 217, 0.22);
+  box-shadow: var(--shadow);
 }
 
 .topology-node.active::after {
@@ -816,8 +803,6 @@
   height: 8px;
   border-radius: 50%;
   background: var(--success);
-  box-shadow: 0 0 12px rgba(16, 185, 129, 0.6);
-  animation: topology-pulse 1.2s ease-in-out infinite;
 }
 
 .topology-node-target {
@@ -936,10 +921,10 @@
   display: grid;
   gap: 3px;
   padding: 7px;
-  border: 1px solid rgba(148, 163, 184, 0.38);
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.96);
-  box-shadow: 0 18px 44px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.08);
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--menu-bg);
+  box-shadow: var(--shadow);
   backdrop-filter: blur(10px);
   transform-origin: 12px 10px;
   animation: topology-context-in 0.14s ease-out;
@@ -947,9 +932,9 @@
 
 .topology-context-menu.danger-only {
   padding: 4px;
-  border-color: rgba(239, 68, 68, 0.3);
-  background: rgba(255, 247, 247, 0.96);
-  box-shadow: 0 16px 38px rgba(127, 29, 29, 0.12), 0 2px 8px rgba(15, 23, 42, 0.08);
+  border-color: rgba(239, 68, 68, 0.34);
+  background: var(--menu-danger-bg);
+  box-shadow: var(--shadow);
 }
 
 .topology-context-menu button {
@@ -1031,18 +1016,20 @@
 }
 
 .panel .settings-card {
-  background: var(--surface);
-  border: 1px solid rgba(34, 158, 217, 0.08);
-  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.015);
+  background: var(--inset-soft);
+  border: 1px solid var(--line);
+  box-shadow: none;
   border-radius: 12px;
-  padding: 16px 20px;
-  transition: transform 0.22s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.22s ease, box-shadow 0.22s ease;
+  padding: 14px 16px;
+  gap: 10px;
+  transition: border-color 0.18s ease, background 0.18s ease;
 }
 
 .panel .settings-card:hover {
   border-color: var(--border-glow-active);
-  box-shadow: var(--shadow-tight);
-  transform: translateY(-2px);
+  background: var(--surface);
+  box-shadow: none;
+  transform: none;
 }
 
 .settings-card.wide {
@@ -1051,9 +1038,12 @@
 
 .settings-card h3,
 .target-setting-block h3,
-.step-card h3 {
+.step-card h3,
+.settings-card .field-label {
   margin: 0;
-  font-size: 15px;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 700;
 }
 
 .form-grid {
@@ -1163,13 +1153,116 @@ select {
   border-radius: 10px;
   outline: none;
   color: var(--ink);
-  background: var(--field-bg);
-  transition: background 0.3s ease, border-color 0.3s ease, box-shadow 0.3s ease, color 0.3s ease;
+  background-color: var(--field-bg);
+  transition: background-color 0.2s var(--ease-out), border-color 0.2s var(--ease-out), box-shadow 0.2s var(--ease-out), color 0.2s var(--ease-out);
+}
+
+/* 统一自定义下拉框触发器外观（降级时提供一致的圆角框与箭头） */
+select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 36px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23229ed9' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 12px center;
+  background-size: 16px 16px;
+  cursor: pointer;
+}
+
+select:hover {
+  border-color: var(--border-glow-active);
+  background-color: var(--inset-soft);
+}
+
+/* 现代浏览器（Chrome/Edge 135+）启用原生 customizable select 与 ::picker(select) 统一弹层 */
+@supports (appearance: base-select) {
+  select,
+  select::picker(select) {
+    appearance: base-select;
+  }
+
+  select {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-right: 12px;
+    background-image: none;
+  }
+
+  select::picker-icon {
+    color: var(--primary);
+    transition: transform 0.2s var(--ease-out);
+  }
+
+  select:open::picker-icon {
+    transform: rotate(180deg);
+  }
+
+  select::picker(select) {
+    min-width: anchor-size(width);
+    margin-top: 6px;
+    padding: 6px;
+    border: 1px solid var(--border-glow);
+    border-radius: 12px;
+    background: var(--surface);
+    color: var(--ink);
+    box-shadow: var(--shadow);
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+    transition:
+      opacity 0.16s var(--ease-out),
+      transform 0.16s var(--ease-out),
+      display 0.16s allow-discrete,
+      overlay 0.16s allow-discrete;
+  }
+
+  select:open::picker(select) {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+
+  @starting-style {
+    select:open::picker(select) {
+      opacity: 0;
+      transform: translateY(-4px) scale(0.98);
+    }
+  }
+
+  select option {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 12px;
+    border-radius: 8px;
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.14s var(--ease-out), color 0.14s var(--ease-out);
+  }
+
+  select option:hover,
+  select option:focus-visible {
+    background: var(--primary-soft);
+    color: var(--ink);
+  }
+
+  select option:checked {
+    background: var(--primary-soft);
+    color: var(--primary-strong);
+    font-weight: 700;
+  }
+
+  select option::checkmark {
+    color: var(--primary);
+    font-weight: 800;
+  }
 }
 
 input::placeholder,
 textarea::placeholder {
-  color: rgba(100, 116, 139, 0.7);
+  color: var(--placeholder);
 }
 
 textarea {
@@ -1184,9 +1277,38 @@ select:focus {
   box-shadow: var(--focus-ring);
 }
 
+input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):user-invalid,
+textarea:user-invalid,
+select:user-invalid {
+  border-color: var(--danger);
+}
+
+.field-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.field-input-wrap input {
+  padding-right: 48px;
+  font-variant-numeric: tabular-nums;
+}
+
+.field-unit {
+  position: absolute;
+  right: 10px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  color: var(--muted);
+  background: var(--inset);
+  font-size: 11px;
+  font-weight: 700;
+  pointer-events: none;
+}
+
 .field-hint {
   display: inline-flex;
-  margin-top: 8px;
+  margin-top: 4px;
   color: var(--muted);
   font-size: 12px;
   font-weight: 600;
@@ -1196,17 +1318,81 @@ select:focus {
   display: flex;
   min-height: 42px;
   align-items: center;
-  gap: 10px;
+  justify-content: space-between;
+  gap: 12px;
   color: var(--ink);
   font-size: 14px;
   font-weight: 600;
+  cursor: pointer;
 }
 
-.toggle-row input {
+.toggle-row span {
+  order: 1;
+}
+
+.toggle-row input[type="checkbox"] {
+  order: 2;
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  flex: 0 0 auto;
+  width: 44px;
+  min-width: 44px;
+  height: 24px;
+  min-height: 24px;
+  margin: 0;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: var(--switch-track);
+  cursor: pointer;
+  transition: background 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.toggle-row input[type="checkbox"]::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
   width: 18px;
   height: 18px;
-  min-height: 18px;
-  accent-color: var(--primary);
+  border-radius: 50%;
+  background: var(--switch-thumb);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.25);
+  transition: transform 0.18s ease;
+}
+
+.toggle-row input[type="checkbox"]:checked {
+  background: linear-gradient(135deg, var(--primary), var(--accent));
+}
+
+.toggle-row input[type="checkbox"]:checked::before {
+  transform: translateX(20px);
+}
+
+.toggle-row input[type="checkbox"]:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 3px;
+}
+
+@media (forced-colors: active) {
+  .toggle-row input[type="checkbox"] {
+    border-color: ButtonText;
+    background: Canvas;
+  }
+
+  .toggle-row input[type="checkbox"]::before {
+    background: ButtonText;
+  }
+
+  .toggle-row input[type="checkbox"]:checked {
+    background: Highlight;
+    border-color: Highlight;
+  }
+
+  .toggle-row input[type="checkbox"]:checked::before {
+    background: HighlightText;
+  }
 }
 
 .login-account {
@@ -1268,15 +1454,15 @@ select:focus {
   grid-template-columns: 34px 1fr;
   gap: 12px;
   padding: 15px;
-  opacity: 0.62;
+  opacity: 0.72;
+  background: var(--inset-soft);
+  box-shadow: none;
 }
 
 .step-card.active {
   opacity: 1;
   border-color: var(--border-glow-active);
-  background:
-    linear-gradient(135deg, rgba(34, 158, 217, 0.1), rgba(56, 189, 248, 0.04)),
-    var(--panel-raised);
+  background: var(--surface);
 }
 
 .step-card.done .step-index {
@@ -1319,7 +1505,7 @@ select:focus {
   height: 34px;
   border-radius: 8px;
   background: linear-gradient(135deg, var(--primary), var(--accent));
-  box-shadow: 0 6px 16px rgba(34, 158, 217, 0.2);
+  box-shadow: 0 6px 16px rgba(34, 158, 217, 0.22);
   pointer-events: none;
   z-index: 1;
   width: 0;
@@ -1335,13 +1521,13 @@ select:focus {
   color: var(--muted);
   background: transparent;
   font-weight: 700;
-  transition: color 0.2s ease, background-color 0.2s ease;
+  transition: color 0.18s var(--ease-out), background-color 0.18s var(--ease-out);
 }
 
 .segmented button.active {
   color: #ffffff;
   background: linear-gradient(135deg, var(--primary), var(--accent));
-  box-shadow: 0 8px 20px rgba(34, 158, 217, 0.24);
+  box-shadow: 0 6px 16px rgba(34, 158, 217, 0.22);
 }
 
 .segmented.indicator-positioned button.active {
@@ -1495,20 +1681,29 @@ select:focus {
   z-index: 60;
   width: min(480px, calc(100vw - 332px));
   visibility: hidden;
+  opacity: 0;
+  transform: translateY(-10px) scale(0.98);
   pointer-events: none;
-  padding: 12px 14px;
-  border-radius: 10px;
+  padding: 12px 16px;
+  border-radius: 12px;
   color: var(--ink);
   border: 1px solid var(--border-glow-active);
   background: var(--overlay);
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
   box-shadow: var(--shadow);
+  font-weight: 600;
   overflow-wrap: anywhere;
+  transition:
+    opacity 0.22s var(--ease-out),
+    transform 0.22s var(--ease-out),
+    visibility 0.22s allow-discrete;
 }
 
 .toast.show {
   visibility: visible;
+  opacity: 1;
+  transform: translateY(0) scale(1);
 }
 
 @media (max-width: 960px) {
@@ -1545,17 +1740,14 @@ select:focus {
 
 .status-dot.success {
   background: var(--success);
-  box-shadow: 0 0 12px rgba(16, 185, 129, 0.5);
 }
 
 .status-dot.danger {
   background: var(--danger);
-  box-shadow: 0 0 12px rgba(239, 68, 68, 0.5);
 }
 
 .status-dot.warning {
   background: var(--warning);
-  box-shadow: 0 0 12px rgba(245, 158, 11, 0.5);
 }
 
 /* Stepper Styles */
@@ -1616,7 +1808,7 @@ select:focus {
   background: linear-gradient(135deg, var(--primary), var(--accent));
   color: #ffffff;
   border-color: var(--surface);
-  box-shadow: 0 0 0 4px var(--primary-soft);
+  box-shadow: 0 6px 16px rgba(34, 158, 217, 0.25);
 }
 
 .step-node.active .step-label {
@@ -1724,7 +1916,6 @@ select:focus {
   .segmented {
     overflow-x: auto;
     flex-wrap: nowrap;
-    scrollbar-width: thin;
   }
 
   .segmented button {

@@ -211,7 +211,7 @@ function readJsonFile(file, label) {
       try {
         resolve(JSON.parse(String(reader.result || "")));
       } catch (error) {
-        reject(new Error(`${label} JSON 格式错误：${error.message}`));
+        reject(new Error(`${label} JSON 格式错误：${error.message}`, { cause: error }));
       }
     });
     reader.addEventListener("error", () => reject(new Error(`${label} 文件读取失败。`)));
@@ -242,19 +242,27 @@ export function setSection(section) {
       window.gsap.killTweensOf([node, ...cards]);
       window.gsap.fromTo(
         node,
-        { opacity: 0, y: 10 },
-        { opacity: 1, y: 0, duration: 0.3, ease: "power2.out", clearProps: "opacity,transform" }
+        { opacity: 0, y: 8 },
+        { opacity: 1, y: 0, duration: 0.22, ease: "power3.out", clearProps: "opacity,transform" }
       );
       if (cards.length) {
         window.gsap.fromTo(
           cards,
-          { opacity: 0, y: 16 },
-          { opacity: 1, y: 0, duration: 0.36, ease: "power2.out", stagger: 0.055, delay: 0.05, clearProps: "opacity,transform" }
+          { opacity: 0, y: 12 },
+          { opacity: 1, y: 0, duration: 0.26, ease: "power3.out", stagger: 0.035, delay: 0.02, clearProps: "opacity,transform" }
         );
       }
     }
   });
-  document.querySelectorAll(".nav-item").forEach((node) => node.classList.toggle("active", node.dataset.section === section));
+  document.querySelectorAll(".nav-item").forEach((node) => {
+    const isActive = node.dataset.section === section;
+    node.classList.toggle("active", isActive);
+    if (isActive) {
+      node.setAttribute("aria-current", "page");
+    } else {
+      node.removeAttribute("aria-current");
+    }
+  });
   const active = document.querySelector(`.nav-item[data-section="${section}"]`);
   if (els.sectionTitle) {
     els.sectionTitle.textContent =

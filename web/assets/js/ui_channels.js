@@ -148,7 +148,7 @@ export function renderChannels() {
               : "未配置 QQ 目标";
           return `
             <article class="channel-card ${collapsed ? "collapsed" : ""}" data-channel-index="${index}" data-channel-key="${escapeHtml(key)}">
-              <button class="channel-summary" type="button" data-toggle-channel="${index}">
+              <button class="channel-summary" type="button" data-toggle-channel="${index}" aria-expanded="${!collapsed}">
                 <div>
                   <div class="channel-title-text">${escapeHtml(title)}</div>
                   <div class="channel-meta">
@@ -158,7 +158,7 @@ export function renderChannels() {
                     <span>${escapeHtml(targetSummary)}</span>
                   </div>
                 </div>
-                <span class="chevron">⌄</span>
+                <span class="chevron" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></span>
               </button>
               <div class="channel-body">
                 <div class="segmented channel-tabs">
@@ -172,14 +172,14 @@ export function renderChannels() {
                   <div class="form-grid">
                     <label class="field">频道用户名<input data-channel-field="channel_username" value="${escapeHtml(cfg.channel_username)}" /></label>
                     <label class="field">起始日期<input data-channel-field="start_time" value="${escapeHtml(cfg.start_time)}" placeholder="YYYY-MM-DD" /></label>
-                    <label class="field">检测间隔<input data-channel-field="check_interval" type="number" value="${escapeHtml(cfg.check_interval)}" /></label>
-                    <label class="field">单次抓取上限<input data-channel-field="msg_limit" type="number" value="${escapeHtml(cfg.msg_limit)}" /></label>
+                    <label class="field">检测间隔<div class="field-input-wrap"><input data-channel-field="check_interval" type="number" value="${escapeHtml(cfg.check_interval)}" /><span class="field-unit">秒</span></div></label>
+                    <label class="field">单次抓取上限<div class="field-input-wrap"><input data-channel-field="msg_limit" type="number" value="${escapeHtml(cfg.msg_limit)}" /><span class="field-unit">条</span></div></label>
                     <label class="field">优先级<input data-channel-field="priority" type="number" value="${escapeHtml(cfg.priority)}" /></label>
                   </div>
                 </section>
                 <section class="channel-section ${group === "content" ? "active" : ""}" data-channel-section="content">
                   <div class="form-grid">
-                    <label class="field">文件大小限制(MB)<input data-channel-field="max_file_size" type="number" step="0.1" value="${escapeHtml(cfg.max_file_size)}" /></label>
+                    <label class="field">文件大小限制<div class="field-input-wrap"><input data-channel-field="max_file_size" type="number" step="0.1" value="${escapeHtml(cfg.max_file_size)}" /><span class="field-unit">MB</span></div></label>
                     <label class="field">媒体文本${triStateSelect("exclude_text_on_media", cfg.exclude_text_on_media)}</label>
                     <label class="field">剧透过滤${triStateSelect("filter_spoiler_messages", cfg.filter_spoiler_messages)}</label>
                     <label class="field">Markdown 链接${triStateSelect("strip_markdown_links", cfg.strip_markdown_links)}</label>
@@ -197,7 +197,7 @@ export function renderChannels() {
                 </section>
                 <section class="channel-section ${group === "filters" ? "active" : ""}" data-channel-section="filters">
                   <label class="toggle-row">
-                    <input data-channel-field="ignore_global_filters" type="checkbox" ${cfg.ignore_global_filters ? "checked" : ""} />
+                    <input data-channel-field="ignore_global_filters" type="checkbox" switch role="switch" ${cfg.ignore_global_filters ? "checked" : ""} />
                     <span>忽略全局文本过滤</span>
                   </label>
                   <div class="form-grid">
@@ -221,7 +221,7 @@ export function renderChannels() {
           `;
         })
         .join("")
-    : '<div class="queue-item"><span>暂无源频道</span><strong>0</strong></div>';
+    : '<div class="list-empty"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6" /><line x1="8" y1="12" x2="21" y2="12" /><line x1="8" y1="18" x2="21" y2="18" /><line x1="3" y1="6" x2="3.01" y2="6" /><line x1="3" y1="12" x2="3.01" y2="12" /><line x1="3" y1="18" x2="3.01" y2="18" /></svg><span>暂无源频道，点击右上角「新增频道」开始配置</span></div>';
 
   document.querySelectorAll(".channel-card[data-channel-index]").forEach((card) => {
     const tgRoot = card.querySelector("[data-channel-tg-selector]");

@@ -213,7 +213,7 @@ export function renderMergeRules() {
               <span class="merge-title-row"><span class="channel-title-text">${escapeHtml(ruleTitle(rule))}</span><span class="merge-strategy">${escapeHtml(strategy?.label || '未选择策略')}</span>${error ? '<span class="merge-draft">待完善</span>' : ''}</span>
               <span class="channel-meta merge-meta"><span class="merge-channel">${rule.channel ? `@${escapeHtml(rule.channel)}` : '未绑定频道'}</span><span class="merge-trigger" title="${escapeHtml(triggerSummary(rule))}">${escapeHtml(triggerSummary(rule))}</span>${rule.rule_class === 'KeywordNextNMerge' ? `<span>后续 ${escapeHtml(rule.params.next_count)} 条</span>` : ''}<span>${escapeHtml(windowSummary)}</span></span>
             </span>
-            <span class="chevron" aria-hidden="true">⌄</span>
+            <span class="chevron" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></span>
           </button>
           <div class="channel-body merge-body" id="${key}-body">
             ${peers.length > 1 ? `<div class="merge-priority-note">@${escapeHtml(rule.channel)} 共 ${peers.length} 条规则，当前为第 ${peerOrder} 条。先能组成完整分组的规则生效；消息不会被重复占用。</div>` : ''}

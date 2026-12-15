@@ -277,7 +277,7 @@ function readJsonFile(file, label) {
       try {
         resolve(JSON.parse(String(reader.result || "")));
       } catch (error) {
-        reject(new Error(`${label} JSON 格式错误：${error.message}`));
+        reject(new Error(`${label} JSON 格式错误：${error.message}`, { cause: error }));
       }
     });
     reader.addEventListener("error", () => reject(new Error(`${label} 文件读取失败。`)));

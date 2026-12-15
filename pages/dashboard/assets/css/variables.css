@@ -10,15 +10,13 @@
   /* ===== 辅助强调色：天蓝（青春活力亮点）===== */
   --accent: #38bdf8;
   --accent-strong: #0ea5e9;
-  --accent-soft: rgba(56, 189, 248, 0.1);
+  --accent-soft: rgba(56, 189, 248, 0.12);
 
-  /* ===== 点缀色：紫罗兰（仅用于指标图标等小面积提亮，避免全蓝单调）===== */
+  /* ===== 点缀色：紫罗兰（小面积提亮）===== */
   --violet: #7c6cf0;
   --violet-soft: rgba(124, 108, 240, 0.12);
 
-  /* ===== 向后兼容别名 =====
-     历史代码沿用 --blue* / --lime* 命名，统一映射到品牌蓝，
-     避免遗漏引用产生荧光绿残留。新代码请直接使用 --primary* / --accent*。 */
+  /* ===== 向后兼容别名 ===== */
   --blue: var(--primary);
   --blue-strong: var(--accent);
   --blue-soft: var(--primary-soft);
@@ -33,15 +31,29 @@
   --panel: var(--surface);
   --panel-solid: var(--surface);
   --panel-raised: var(--surface);
-  /* 凹陷区：替代暗色模式下的 rgba(7,11,26,*) 深蓝黑底 */
   --inset: #f1f5f9;
   --inset-soft: #f8fafc;
-  --overlay: rgba(255, 255, 255, 0.72);
+  --overlay: rgba(255, 255, 255, 0.82);
+  --menu-bg: rgba(255, 255, 255, 0.96);
+  --menu-danger-bg: rgba(255, 247, 247, 0.96);
+  --page-bg:
+    radial-gradient(900px 500px at 88% -8%, rgba(56, 189, 248, 0.18), transparent 62%),
+    radial-gradient(720px 420px at 0% 8%, rgba(34, 158, 217, 0.12), transparent 58%),
+    linear-gradient(180deg, #f6f9fc 0%, #eef3fa 100%);
+  --auth-bg:
+    radial-gradient(720px 400px at 78% 6%, rgba(56, 189, 248, 0.24), transparent 60%),
+    radial-gradient(560px 320px at 6% 92%, rgba(34, 158, 217, 0.16), transparent 58%),
+    linear-gradient(180deg, #f6f9fc 0%, #e9f0f9 100%);
+  --sidebar-bg: linear-gradient(180deg, #ffffff 0%, #f4f8fc 100%);
+  --grid-dot: rgba(34, 158, 217, 0.22);
+  --topology-edge-idle: rgba(100, 116, 139, 0.45);
+  --scrim-bg: rgba(15, 23, 42, 0.32);
 
   /* ===== 文字 ===== */
   --ink: #0f172a;
   --text: #334155;
   --muted: #64748b;
+  --placeholder: #64748b;
 
   /* ===== 线条与边框 ===== */
   --line: rgba(15, 23, 42, 0.08);
@@ -49,19 +61,33 @@
   --border-glow: rgba(34, 158, 217, 0.2);
   --border-glow-active: rgba(34, 158, 217, 0.45);
 
-  /* ===== 语义色（独立，不再共用品牌主色）===== */
+  /* ===== 语义色 ===== */
   --danger: #ef4444;
   --danger-soft: rgba(239, 68, 68, 0.1);
   --success: #10b981;
   --success-soft: rgba(16, 185, 129, 0.12);
   --warning: #f59e0b;
   --warning-soft: rgba(245, 158, 11, 0.12);
+  --warning-ink: #92400e;
 
   --soft: rgba(15, 23, 42, 0.04);
   --field-bg: #ffffff;
+  --switch-track: #cbd5e1;
+  --switch-thumb: #ffffff;
 
-  /* ===== 阴影：蓝色柔光（替代原荧光绿光晕）===== */
+  /* ===== 滚动条 ===== */
+  --scrollbar-track: transparent;
+  --scrollbar-thumb: rgba(34, 158, 217, 0.32);
+
+  /* ===== 阴影与焦点环 ===== */
   --shadow: 0 10px 30px rgba(34, 158, 217, 0.1), 0 2px 6px rgba(15, 23, 42, 0.05);
   --shadow-tight: 0 4px 14px rgba(34, 158, 217, 0.1), 0 1px 3px rgba(15, 23, 42, 0.06);
   --focus-ring: 0 0 0 3px rgba(34, 158, 217, 0.22);
+
+  /* ===== 统一动效曲线 ===== */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+
+  accent-color: var(--primary);
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
 }

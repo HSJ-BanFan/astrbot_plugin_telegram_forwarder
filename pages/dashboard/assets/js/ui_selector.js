@@ -194,7 +194,7 @@ export function renderQQTargetSelector({ root, manualInput, inheritLabel = "ๆช้
     .join("");
 
   const visibleGroups = compact
-    ? [...groups].sort((a, b) =>
+    ? groups.toSorted((a, b) =>
         Number(Boolean(targetForGroup(targets, b.group_id))) - Number(Boolean(targetForGroup(targets, a.group_id))),
       )
     : groups;
@@ -310,6 +310,7 @@ export function renderQQTargetSelector({ root, manualInput, inheritLabel = "ๆช้
     });
     manualQQInput.addEventListener("keydown", (event) => {
       if (event.key === "Enter") {
+        if (event.isComposing || event.keyCode === 229) return;
         event.preventDefault();
         addManualQQTarget();
       }
@@ -399,7 +400,7 @@ export function renderTGChannelSelector({ root, manualInput, compact = false }) 
     : "";
 
   const visibleChannels = compact
-    ? [...channels].sort((a, b) =>
+    ? channels.toSorted((a, b) =>
         Number(String(b.channel_ref || "") === currentRef) - Number(String(a.channel_ref || "") === currentRef),
       )
     : channels;

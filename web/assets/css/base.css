@@ -11,15 +11,43 @@ body {
   margin: 0;
   min-height: 100%;
   color: var(--text);
-  /* 蓝白 mesh 背景：柔和天蓝光斑 + 淡蓝白垂直渐变，替代原网格 + 荧光绿扫描线 */
-  background:
-    radial-gradient(900px 500px at 88% -8%, rgba(56, 189, 248, 0.18), transparent 62%),
-    radial-gradient(720px 420px at 0% 8%, rgba(34, 158, 217, 0.12), transparent 58%),
-    linear-gradient(180deg, #f6f9fc 0%, #eef3fa 100%);
+  background: var(--page-bg);
   background-attachment: fixed;
-  font-family: "DM Sans", Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  caret-color: var(--primary);
+  font-family: "DM Sans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   line-height: 1.5;
   transition: background 0.3s ease, border-color 0.3s ease, color 0.3s ease, box-shadow 0.3s ease;
+}
+
+::selection {
+  background: var(--primary-tint);
+  color: var(--ink);
+}
+
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+.skip-link:focus-visible {
+  position: fixed;
+  top: 12px;
+  left: 12px;
+  z-index: 200;
+  padding: 10px 14px;
+  border-radius: 10px;
+  color: #ffffff;
+  background: var(--primary-strong);
+  font-weight: 700;
+  text-decoration: none;
+  box-shadow: var(--shadow);
 }
 
 button,
@@ -103,11 +131,14 @@ select {
   display: grid;
   place-items: center;
   padding: 24px;
-  /* 登录首屏：稍强的蓝色光晕，作为视觉记忆点 */
-  background:
-    radial-gradient(720px 400px at 78% 6%, rgba(56, 189, 248, 0.24), transparent 60%),
-    radial-gradient(560px 320px at 6% 92%, rgba(34, 158, 217, 0.16), transparent 58%),
-    linear-gradient(180deg, #f6f9fc, #e9f0f9);
+  background: var(--auth-bg);
+}
+
+.auth-subtitle {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
 }
 
 .auth-panel {
@@ -128,10 +159,9 @@ select {
   place-items: center;
   border-radius: 50%;
   color: #ffffff;
-  /* Telegram 蓝 → 天蓝青的活力渐变 */
   background: linear-gradient(135deg, var(--primary), var(--accent));
   font-weight: 800;
-  box-shadow: 0 0 0 1px rgba(34, 158, 217, 0.24), 0 12px 28px rgba(34, 158, 217, 0.28);
+  box-shadow: 0 8px 20px rgba(34, 158, 217, 0.25);
 }
 
 .auth-logo {
@@ -144,7 +174,6 @@ select {
   height: 42px;
   flex: 0 0 auto;
   font-size: 14px;
-  animation: brand-breathe 4s ease-in-out infinite;
 }
 
 .auth-panel h1,
@@ -153,8 +182,8 @@ select {
 .settings-card h3,
 .step-card h3 {
   color: var(--ink);
-  letter-spacing: 0;
-  font-family: "Space Grotesk", "DM Sans", Inter, ui-sans-serif, system-ui, sans-serif;
+  letter-spacing: -0.01em;
+  font-family: "DM Sans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
 }
 
 .auth-panel h1 {
@@ -185,8 +214,7 @@ select {
   flex-direction: column;
   padding: 20px 16px 16px;
   border-right: 1px solid var(--line);
-  /* 白底带淡蓝渐变，替代深色玻璃 */
-  background: linear-gradient(180deg, #ffffff, #f4f8fc);
+  background: var(--sidebar-bg);
   transition: background 0.3s ease, border-color 0.3s ease;
   overflow-y: auto;
 }
@@ -280,7 +308,6 @@ select {
   font-size: 11px;
   font-weight: 800;
   letter-spacing: 0.14em;
-  opacity: 0.72;
 }
 
 .nav-group-label:first-child {
@@ -299,7 +326,7 @@ select {
   background: transparent;
   text-align: left;
   font-weight: 600;
-  transition: background 0.2s ease, color 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease;
+  transition: background-color 0.18s var(--ease-out), color 0.18s var(--ease-out), transform 0.18s var(--ease-out), box-shadow 0.18s var(--ease-out);
 }
 
 .nav-item svg {
@@ -328,7 +355,7 @@ select {
 .nav-item.active {
   color: #ffffff;
   background: linear-gradient(135deg, var(--primary), var(--accent));
-  box-shadow: 0 10px 24px rgba(34, 158, 217, 0.28);
+  box-shadow: 0 8px 20px rgba(34, 158, 217, 0.24);
 }
 
 .sidebar-exit {
@@ -352,9 +379,10 @@ select {
 }
 
 .topbar h1 {
-  margin: 3px 0 0;
-  font-size: 30px;
-  line-height: 1.15;
+  margin: 0;
+  font-size: 28px;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
 }
 
 .eyebrow {
@@ -404,7 +432,7 @@ select {
     inset: 0;
     z-index: 20;
     display: block;
-    background: rgba(15, 23, 42, 0.32);
+    background: var(--scrim-bg);
     opacity: 0;
     pointer-events: none;
     transition: opacity 0.2s ease;
@@ -516,36 +544,36 @@ select {
   }
 }
 
-/* 品牌圆点呼吸光晕：给静态侧栏一个持续的生命体征 */
-@keyframes brand-breathe {
-  0%,
-  100% {
-    box-shadow: 0 0 0 1px rgba(34, 158, 217, 0.24), 0 10px 24px rgba(34, 158, 217, 0.26);
+/* 传统 WebKit 滚动条仅在不支持标准 scrollbar-color 时启用 */
+@supports not (scrollbar-color: auto) {
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
   }
-  50% {
-    box-shadow: 0 0 0 1px rgba(34, 158, 217, 0.32), 0 14px 34px rgba(34, 158, 217, 0.44);
+
+  ::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+
+  ::-webkit-scrollbar-thumb {
+    border: 2px solid transparent;
+    border-radius: 99px;
+    background-color: var(--scrollbar-thumb);
+    background-clip: content-box;
   }
 }
 
-/* 滚动条融入蓝白主题 */
-::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
-}
+@media (forced-colors: active) {
+  :where(button, a, input, select, textarea):focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
 
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-::-webkit-scrollbar-thumb {
-  border: 3px solid transparent;
-  border-radius: 99px;
-  background-color: rgba(34, 158, 217, 0.28);
-  background-clip: content-box;
-}
-
-::-webkit-scrollbar-thumb:hover {
-  background-color: rgba(34, 158, 217, 0.5);
+  .nav-item.active {
+    border: 2px solid Highlight;
+    color: HighlightText;
+    background: Highlight;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

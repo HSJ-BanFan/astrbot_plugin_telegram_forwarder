@@ -197,8 +197,8 @@ function syncForwardTabIndicator() {
           window.gsap.to(indicator, {
             left: targetLeft,
             width: targetWidth,
-            duration: 0.3,
-            ease: "power2.out",
+            duration: 0.26,
+            ease: "power3.out",
             onStart: () => {
               els.forwardTabs.classList.add("indicator-positioned");
             }
@@ -215,12 +215,13 @@ function syncForwardTabIndicator() {
 
 function renderField(field, value, attrName) {
   const attr = `${attrName}="${field.key}"`;
+  const fieldId = `fwd-${escapeHtml(field.key)}`;
   if (field.type === "bool") {
     return `
       <div class="settings-card">
         <h3>${escapeHtml(field.label)}</h3>
-        <label class="toggle-row">
-          <input ${attr} type="checkbox" ${value ? "checked" : ""} />
+        <label class="toggle-row" for="${fieldId}">
+          <input id="${fieldId}" ${attr} type="checkbox" switch role="switch" ${value ? "checked" : ""} />
           <span>开启</span>
         </label>
       </div>
@@ -229,8 +230,8 @@ function renderField(field, value, attrName) {
   if (field.type === "select") {
     return `
       <div class="settings-card">
-        <h3>${escapeHtml(field.label)}</h3>
-        <select ${attr}>
+        <label class="field-label" for="${fieldId}">${escapeHtml(field.label)}</label>
+        <select id="${fieldId}" ${attr}>
           ${field.options.map((option) => `<option value="${escapeHtml(option)}" ${option === value ? "selected" : ""}>${escapeHtml(option)}</option>`).join("")}
         </select>
       </div>
@@ -259,27 +260,31 @@ function renderField(field, value, attrName) {
   if (field.type === "list") {
     return `
       <div class="settings-card">
-        <h3>${escapeHtml(field.label)}</h3>
-        <textarea ${attr} rows="4">${escapeHtml(joinList(value))}</textarea>
+        <label class="field-label" for="${fieldId}">${escapeHtml(field.label)}</label>
+        <textarea id="${fieldId}" ${attr} rows="4">${escapeHtml(joinList(value))}</textarea>
       </div>
     `;
   }
   if (field.type === "textarea") {
     return `
       <div class="settings-card wide">
-        <h3>${escapeHtml(field.label)}</h3>
-        <textarea ${attr} rows="8">${escapeHtml(value ?? "")}</textarea>
+        <label class="field-label" for="${fieldId}">${escapeHtml(field.label)}</label>
+        <textarea id="${fieldId}" ${attr} rows="8">${escapeHtml(value ?? "")}</textarea>
       </div>
     `;
   }
   const inputType = field.type === "int" || field.type === "float" ? "number" : field.type === "password" ? "password" : "text";
   const step = field.type === "float" ? ' step="0.1"' : "";
   const placeholder = field.placeholder ? ` placeholder="${escapeHtml(field.placeholder)}"` : "";
+  const inputHtml = `<input id="${fieldId}" ${attr} type="${inputType}"${step}${placeholder} value="${escapeHtml(value ?? "")}" />`;
   return `
     <div class="settings-card">
-      <h3>${escapeHtml(field.label)}</h3>
-      <input ${attr} type="${inputType}"${step}${placeholder} value="${escapeHtml(value ?? "")}" />
-      ${field.suffix ? `<span class="field-hint">${escapeHtml(field.suffix)}</span>` : ""}
+      <label class="field-label" for="${fieldId}">${escapeHtml(field.label)}</label>
+      ${
+        field.suffix
+          ? `<div class="field-input-wrap">${inputHtml}<span class="field-unit">${escapeHtml(field.suffix)}</span></div>`
+          : inputHtml
+      }
     </div>
   `;
 }
@@ -298,8 +303,8 @@ export function renderForwardConfig() {
     if (cards.length) {
       window.gsap.killTweensOf(cards);
       window.gsap.fromTo(cards,
-        { opacity: 0, y: 15 },
-        { opacity: 1, y: 0, duration: 0.35, stagger: 0.04, ease: "power2.out" }
+        { opacity: 0, y: 10 },
+        { opacity: 1, y: 0, duration: 0.24, stagger: 0.025, ease: "power3.out", clearProps: "opacity,transform" }
       );
     }
   }
