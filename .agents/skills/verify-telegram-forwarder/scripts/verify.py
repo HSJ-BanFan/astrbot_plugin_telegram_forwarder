@@ -126,6 +126,7 @@ def worker(mode: str, data_root: Path):
     tempfile.tempdir = str(data_root)
     policy = child_policy
     if mode == "pytest":
+        os.environ["PYTEST_VERSION"] = importlib.metadata.version("pytest")
         python_env = prepare_onebot_environment(data_root)
         os.environ.update(python_env)
         policy = functools.partial(

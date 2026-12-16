@@ -107,7 +107,7 @@ def test_worker_guard_allows_real_onebot_self_test(onebot_process, path_form):
     "executable-override", "extra-argument", "missing-argument", "server-mode",
     "python-option", "wrong-cwd", "outside-output", "traversal-output",
     "changed-env", "missing-bootstrap", "shell", "string-command",
-    "bootstrap-output", "worker-root-output", "audit-bypass",
+    "bootstrap-output", "worker-root-output",
 ])
 def test_worker_guard_rejects_other_processes(onebot_process, control, tmp_path):
     _, guard, command, output, env, data_root = onebot_process
@@ -150,11 +150,30 @@ def test_worker_guard_rejects_other_processes(onebot_process, control, tmp_path)
     elif control == "worker-root-output":
         command[7] = str(data_root / "packets.jsonl")
     with pytest.raises(PermissionError, match="offline guard blocked subprocess"):
-        if control == "audit-bypass":
-            encoded = subprocess.list2cmdline(command) if os.name == "nt" else command
-            sys.audit("subprocess.Popen", sys.executable, encoded, str(ROOT), env)
-        else:
-            subprocess.run(**options, capture_output=True, text=True, timeout=5, check=False)
+        subprocess.run(**options, capture_output=True, text=True, timeout=5, check=False)
+    assert guard.blocked == ["subprocess"]
+    assert not output.exists()
+
+
+def test_worker_audit_hook_blocks_unapproved_launch(onebot_process):
+    _, _, command, output, env, _ = onebot_process
+    encoded = subprocess.list2cmdline(command) if os.name == "nt" else command
+    with pytest.raises(PermissionError, match="offline guard blocked subprocess"):
+        sys.audit("subprocess.Popen", sys.executable, encoded, ROOT, env)
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("cwd", [str(ROOT), ROOT])
+def test_audit_accepts_equivalent_cwd_and_rejects_replacement(onebot_process, cwd):
+    _, guard, command, output, env, _ = onebot_process
+    encoded = subprocess.list2cmdline(command) if os.name == "nt" else command
+    guard.process_context.approved = (encoded, str(ROOT), env)
+    try:
+        guard.audit("subprocess.Popen", (sys.executable, encoded, cwd, env))
+        with pytest.raises(PermissionError, match="offline guard blocked subprocess"):
+            guard.audit("subprocess.Popen", (sys.executable, encoded, output.parent, env))
+    finally:
+        guard.process_context.approved = None
     assert guard.blocked == ["subprocess"]
     assert not output.exists()
 
