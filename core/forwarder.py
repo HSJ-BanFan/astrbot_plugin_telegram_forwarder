@@ -1,5 +1,7 @@
 import asyncio
+import math
 import re
+import time
 from contextlib import nullcontext, suppress
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
@@ -48,6 +50,28 @@ def _compile_user_regex(
         return re.compile(pattern, flags), None
     except re.error as exc:
         return None, exc
+
+
+def _extract_flood_wait_seconds(exc: Exception) -> int | None:
+    """Return a positive FloodWait cooldown when *exc* is a FloodWaitError."""
+    is_flood_wait = type(exc).__name__ == "FloodWaitError"
+    if not is_flood_wait:
+        try:
+            from telethon.errors import FloodWaitError
+        except Exception:
+            FloodWaitError = None
+        if FloodWaitError is not None:
+            try:
+                is_flood_wait = isinstance(exc, FloodWaitError)
+            except Exception:
+                is_flood_wait = False
+    if not is_flood_wait:
+        return None
+    try:
+        seconds = int(getattr(exc, "seconds", 1) or 1)
+    except (TypeError, ValueError, OverflowError):
+        return 1
+    return max(1, seconds)
 
 
 def _pending_item_key(item: dict) -> PendingMessageKey:
@@ -172,6 +196,8 @@ class Forwarder:
         self._channel_locks = {}
         # 上次检查时间 (Key: ChannelName)
         self._channel_last_check = {}
+        self._channel_flood_wait_until: dict[str, float] = {}
+        self._channel_health: dict[str, dict] = {}
         # 全局发送锁，确保所有频道的消息按顺序发送，避免交错
         self._global_send_lock = asyncio.Lock()
         # 发送任务锁，避免定时发送与立即发送并发执行导致重复发送
@@ -488,7 +514,7 @@ class Forwarder:
     def _positive_int(value, fallback: int, minimum: int = 1) -> int:
         try:
             parsed = int(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             parsed = fallback
         return max(minimum, parsed)
 
@@ -944,6 +970,14 @@ class Forwarder:
         logger.debug(
             f"[Capture] 开始检查 Telegram 频道更新 (共 {len(channels_config)} 个频道)..."
         )
+        forward_cfg = self.config.get("forward_config", {})
+        fetch_concurrency = min(
+            16,
+            self._positive_int(
+                forward_cfg.get("channel_fetch_concurrency", 4), 4
+            ),
+        )
+        fetch_semaphore = asyncio.Semaphore(fetch_concurrency)
 
         async def fetch_one(cfg):
             try:
@@ -953,6 +987,17 @@ class Forwarder:
                 if not channel_name:
                     return 0, []
                 clear_generation = self._queue_clear_generation
+                now = datetime.now().timestamp()
+                flood_wait_until = getattr(
+                    self, "_channel_flood_wait_until", {}
+                ).get(channel_name, 0.0)
+                if now < flood_wait_until:
+                    remaining_seconds = int(math.ceil(flood_wait_until - now))
+                    logger.warning(
+                        f"[Capture] 频道 {channel_name} 处于 FloodWait 冷却中，"
+                        f"剩余 {remaining_seconds}s，跳过本轮拉取。"
+                    )
+                    return 0, []
 
                 effective_cfg = self._get_effective_config(channel_name)
 
@@ -960,7 +1005,6 @@ class Forwarder:
                 msg_limit = effective_cfg["msg_limit"]
 
                 # 1. 优先检查抓取间隔，没到时间直接退出，避免无效开销
-                now = datetime.now().timestamp()
                 last_check = self._channel_last_check.get(channel_name, 0)
                 if not force and now - last_check < interval:
                     return 0, []
@@ -1001,22 +1045,23 @@ class Forwarder:
                         return 0, []
                     self._channel_last_check[channel_name] = now
                     logger.debug(f"[Capture] 正在拉取: {channel_name}")
-                    messages = await self._fetch_channel_messages(
-                        channel_name, start_date, msg_limit
-                    )
-                    if self._queue_clear_stale(clear_generation):
-                        logger.info(
-                            f"[Capture] 频道 {channel_name} 在队列清空期间跳过本轮入队。"
+                    async with fetch_semaphore:
+                        messages = await self._fetch_channel_messages(
+                            channel_name, start_date, msg_limit
                         )
-                        return 0, []
-                    messages = await self._prepare_album_boundaries(
-                        channel_name, messages, msg_limit
-                    )
-                    if self._queue_clear_stale(clear_generation):
-                        logger.info(
-                            f"[Capture] 频道 {channel_name} 在队列清空期间跳过本轮入队。"
+                        if self._queue_clear_stale(clear_generation):
+                            logger.info(
+                                f"[Capture] 频道 {channel_name} 在队列清空期间跳过本轮入队。"
+                            )
+                            return 0, []
+                        messages = await self._prepare_album_boundaries(
+                            channel_name, messages, msg_limit
                         )
-                        return 0, []
+                        if self._queue_clear_stale(clear_generation):
+                            logger.info(
+                                f"[Capture] 频道 {channel_name} 在队列清空期间跳过本轮入队。"
+                            )
+                            return 0, []
                     monitor_hit_count = 0
                     monitor_hit_targets = []
                     added_count = 0
@@ -2839,6 +2884,130 @@ class Forwarder:
         if recall_registry is not None:
             await recall_registry.close()
 
+    def _record_channel_fetch_success(self, channel_name: str) -> None:
+        now = time.time()
+        flood_waits = getattr(self, "_channel_flood_wait_until", None)
+        if not isinstance(flood_waits, dict):
+            flood_waits = {}
+            self._channel_flood_wait_until = flood_waits
+        flood_waits.pop(channel_name, None)
+        health = getattr(self, "_channel_health", None)
+        if not isinstance(health, dict):
+            health = {}
+            self._channel_health = health
+        health[channel_name] = {
+            "status": "ok",
+            "last_checked_at": now,
+            "last_success_at": now,
+            "last_error": "",
+            "flood_wait_until": 0.0,
+        }
+
+    def _record_channel_fetch_flood_wait(
+        self, channel_name: str, wait_seconds: int
+    ) -> float:
+        now = time.time()
+        wait_until = now + wait_seconds
+        flood_waits = getattr(self, "_channel_flood_wait_until", None)
+        if not isinstance(flood_waits, dict):
+            flood_waits = {}
+            self._channel_flood_wait_until = flood_waits
+        flood_waits[channel_name] = wait_until
+        health = getattr(self, "_channel_health", None)
+        if not isinstance(health, dict):
+            health = {}
+            self._channel_health = health
+        previous = health.get(channel_name, {})
+        health[channel_name] = {
+            "status": "flood_wait",
+            "last_checked_at": now,
+            "last_success_at": previous.get("last_success_at"),
+            "last_error": f"FloodWait ({wait_seconds}s)",
+            "flood_wait_until": wait_until,
+        }
+        return wait_until
+
+    def _record_channel_fetch_error(
+        self, channel_name: str, error: Exception
+    ) -> None:
+        now = time.time()
+        health = getattr(self, "_channel_health", None)
+        if not isinstance(health, dict):
+            health = {}
+            self._channel_health = health
+        previous = health.get(channel_name, {})
+        health[channel_name] = {
+            "status": "error",
+            "last_checked_at": now,
+            "last_success_at": previous.get("last_success_at"),
+            "last_error": str(error)[:200],
+            "flood_wait_until": 0.0,
+        }
+
+    def get_channel_health_snapshot(
+        self, now: float | None = None
+    ) -> dict[str, dict]:
+        """Return a read-only snapshot of per-channel fetch health."""
+        current = time.time() if now is None else float(now)
+        health = getattr(self, "_channel_health", {})
+        flood_waits = getattr(self, "_channel_flood_wait_until", {})
+        if not isinstance(health, dict):
+            health = {}
+        if not isinstance(flood_waits, dict):
+            flood_waits = {}
+        snapshot: dict[str, dict] = {}
+        for channel_name, raw_entry in health.items():
+            entry = dict(raw_entry)
+            status = entry.get("status", "idle")
+            flood_until = float(
+                entry.get("flood_wait_until", 0.0)
+                or flood_waits.get(channel_name, 0.0)
+                or 0.0
+            )
+            remaining = max(0.0, flood_until - current)
+            if status == "flood_wait" and remaining <= 0:
+                status = (
+                    "ok" if entry.get("last_success_at") else "idle"
+                )
+                entry["flood_wait_until"] = 0.0
+                remaining = 0.0
+            elif status == "flood_wait":
+                entry["flood_wait_until"] = flood_until
+            else:
+                remaining = 0.0
+                entry["flood_wait_until"] = 0.0
+            entry["status"] = status
+            entry.setdefault("last_checked_at", 0.0)
+            entry.setdefault("last_success_at", None)
+            entry.setdefault("last_error", "")
+            entry.setdefault("flood_wait_until", 0.0)
+            entry["flood_wait_remaining_sec"] = remaining
+            snapshot[channel_name] = entry
+        for channel_name, raw_until in flood_waits.items():
+            if channel_name in snapshot:
+                continue
+            flood_until = float(raw_until or 0.0)
+            remaining = max(0.0, flood_until - current)
+            if remaining <= 0:
+                snapshot[channel_name] = {
+                    "status": "idle",
+                    "last_checked_at": 0.0,
+                    "last_success_at": None,
+                    "last_error": "",
+                    "flood_wait_until": 0.0,
+                    "flood_wait_remaining_sec": 0.0,
+                }
+            else:
+                snapshot[channel_name] = {
+                    "status": "flood_wait",
+                    "last_checked_at": 0.0,
+                    "last_success_at": None,
+                    "last_error": "",
+                    "flood_wait_until": flood_until,
+                    "flood_wait_remaining_sec": remaining,
+                }
+        return snapshot
+
     async def _fetch_channel_messages(
         self,
         channel_name: str,
@@ -2903,6 +3072,7 @@ class Forwarder:
                         logger.info(
                             f"[Fetch] {channel_name}: 首次运行且无冷启动设置，初始化 ID -> {msgs[0].id}"
                         )
+                    self._record_channel_fetch_success(channel_name)
                     return []
             else:
                 # 2. 正常增量抓取
@@ -2948,9 +3118,21 @@ class Forwarder:
 
                 new_messages.append(message)
 
+            self._record_channel_fetch_success(channel_name)
             return new_messages
 
         except Exception as e:
+            wait_seconds = _extract_flood_wait_seconds(e)
+            if wait_seconds is not None:
+                wait_until = self._record_channel_fetch_flood_wait(
+                    channel_name, wait_seconds
+                )
+                logger.warning(
+                    f"[Fetch] {channel_name}: 触发 FloodWait，冷却 {wait_seconds}s "
+                    f"(until={wait_until:.0f})"
+                )
+                return []
+
             error_msg = str(e)
             if (
                 not _retried
@@ -2966,6 +3148,7 @@ class Forwarder:
                 logger.error(
                     "[Fetch] Telethon 数据库文件损坏 (malformed)。建议重载插件。"
                 )
+            self._record_channel_fetch_error(channel_name, e)
             logger.error(f"[Fetch] {channel_name}: 访问失败 - {e}")
             return []
 

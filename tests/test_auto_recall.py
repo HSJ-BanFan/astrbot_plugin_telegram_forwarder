@@ -295,6 +295,41 @@ async def test_telegram_sender_caches_entity_and_invalidates_on_forward_error():
     assert client.get_entity.await_count == 2
 
 
+@pytest.mark.asyncio
+async def test_telegram_sender_entity_cache_tracks_client_object_identity():
+    from astrbot_plugin_telegram_forwarder.core.senders.telegram import TelegramSender
+
+    entity_one = object()
+    entity_two = object()
+    client_one = SimpleNamespace(
+        get_entity=AsyncMock(return_value=entity_one),
+        forward_messages=AsyncMock(return_value=[]),
+    )
+    client_two = SimpleNamespace(
+        get_entity=AsyncMock(return_value=entity_two),
+        forward_messages=AsyncMock(return_value=[]),
+    )
+    sender = TelegramSender(
+        client_one,
+        {"target_channel": "target"},
+        recall_registry=RecallRegistry(max_pending=1),
+    )
+
+    await sender.send([[SimpleNamespace(id=1)]], "source")
+    assert sender._target_entity_cache_client is client_one
+    assert sender._target_entity_cache == {"target": entity_one}
+
+    await sender.send([[SimpleNamespace(id=2)]], "source")
+    client_one.get_entity.assert_awaited_once_with("target")
+
+    sender.client = client_two
+    await sender.send([[SimpleNamespace(id=3)]], "source")
+
+    assert sender._target_entity_cache_client is client_two
+    assert sender._target_entity_cache == {"target": entity_two}
+    client_two.get_entity.assert_awaited_once_with("target")
+
+
 @pytest.mark.parametrize(
     ("origin", "expected_call"),
     [

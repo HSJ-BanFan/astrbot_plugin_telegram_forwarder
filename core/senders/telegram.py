@@ -33,7 +33,8 @@ class TelegramSender:
             if recall_registry is not None
             else RecallRegistry.from_config(config)
         )
-        self._target_entity_cache: dict[tuple[int, object], object] = {}
+        self._target_entity_cache: dict[object, object] = {}
+        self._target_entity_cache_client: object | None = None
 
     async def _recall_telegram_receipt(
         self, entity: object, receipt: SendReceipt
@@ -105,7 +106,10 @@ class TelegramSender:
                 ):
                     target = int(target)
                 # 获取目标实体
-                target_cache_key = (id(self.client), target)
+                if self._target_entity_cache_client is not self.client:
+                    self._target_entity_cache.clear()
+                    self._target_entity_cache_client = self.client
+                target_cache_key = target
                 target_entity = self._target_entity_cache.get(
                     target_cache_key, _MISSING
                 )

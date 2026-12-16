@@ -348,6 +348,10 @@ def make_forwarder(forwarder_module, storage: FakeStorage, *, strict_ack: bool):
     forwarder._queue_clear_active = False
     forwarder._active_send_tasks = set()
     forwarder._active_tasks = set()
+    forwarder._channel_locks = {}
+    forwarder._channel_last_check = {}
+    forwarder._channel_flood_wait_until = {}
+    forwarder._channel_health = {}
     forwarder._shutdown_complete = asyncio.Event()
     forwarder._track_current_task = lambda: None
     forwarder._is_curfew = lambda: False
@@ -861,6 +865,171 @@ async def test_check_updates_force_bypasses_channel_interval():
     forwarder._fetch_channel_messages.assert_awaited_once()
     assert storage.pending[0]["id"] == 901
     assert storage.get_channel_data("demo")["last_post_id"] == 901
+
+
+def test_extract_flood_wait_seconds_handles_missing_and_zero_values():
+    forwarder_module = load_forwarder_module()
+
+    class FloodWaitError(Exception):
+        def __init__(self, seconds=None):
+            if seconds is not None:
+                self.seconds = seconds
+
+    assert forwarder_module._extract_flood_wait_seconds(FloodWaitError()) == 1
+    assert forwarder_module._extract_flood_wait_seconds(FloodWaitError(0)) == 1
+    assert forwarder_module._extract_flood_wait_seconds(FloodWaitError(7)) == 7
+    assert forwarder_module._extract_flood_wait_seconds(RuntimeError("x")) is None
+
+
+@pytest.mark.asyncio
+async def test_check_updates_respects_channel_fetch_concurrency():
+    forwarder_module = load_forwarder_module()
+    storage = FakeStorage([])
+    forwarder = make_forwarder(forwarder_module, storage, strict_ack=True)
+    forwarder.config["source_channels"] = [
+        {"channel_username": f"chan-{index}", "priority": 0}
+        for index in range(1, 5)
+    ]
+    forwarder.config["forward_config"]["channel_fetch_concurrency"] = 2
+    forwarder._get_effective_config = lambda channel: {
+        "check_interval": 0,
+        "msg_limit": 1,
+    }
+    release = asyncio.Event()
+    two_started = asyncio.Event()
+    started: list[str] = []
+    active = 0
+    max_active = 0
+
+    async def fetch_channel_messages(channel_name, start_date, msg_limit):
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        started.append(channel_name)
+        if active >= 2:
+            two_started.set()
+        await release.wait()
+        active -= 1
+        return []
+
+    forwarder._fetch_channel_messages = fetch_channel_messages
+    forwarder._prepare_album_boundaries = AsyncMock(
+        side_effect=lambda channel, msgs, limit: msgs
+    )
+    forwarder._is_monitor_matched = MagicMock(return_value=False)
+    task = asyncio.create_task(forwarder.check_updates(force=True))
+    try:
+        await asyncio.wait_for(two_started.wait(), timeout=1)
+        await asyncio.sleep(0.01)
+        assert max_active == 2
+        assert sorted(started) == ["chan-1", "chan-2"]
+        release.set()
+        report = await asyncio.wait_for(task, timeout=1)
+    finally:
+        release.set()
+
+    assert max_active == 2
+    assert report.added_count == 0
+
+
+@pytest.mark.asyncio
+async def test_flood_wait_cooldown_skips_force_and_snapshot_reports_health():
+    forwarder_module = load_forwarder_module()
+    storage = FakeStorage([])
+    storage.channel_data["demo"] = {"last_post_id": 100}
+    forwarder = make_forwarder(forwarder_module, storage, strict_ack=True)
+    forwarder.config["source_channels"] = [
+        {"channel_username": "demo", "priority": 0}
+    ]
+    forwarder._get_effective_config = lambda channel: {
+        "enable_deduplication": False,
+        "check_interval": 0,
+        "msg_limit": 1,
+    }
+    state = {"mode": "flood"}
+
+    class FloodWaitError(Exception):
+        def __init__(self, seconds):
+            self.seconds = seconds
+
+    class MessageIterator:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if state["mode"] == "flood":
+                raise FloodWaitError(30)
+            if state["mode"] == "error":
+                raise RuntimeError("channel unavailable")
+            raise StopAsyncIteration
+
+    forwarder.client = SimpleNamespace(
+        get_input_entity=AsyncMock(return_value=SimpleNamespace()),
+        iter_messages=lambda **_kwargs: MessageIterator(),
+    )
+
+    started_at = time.time()
+    assert await forwarder._fetch_channel_messages("demo", None, 10) == []
+    wait_until = forwarder._channel_flood_wait_until["demo"]
+    assert started_at + 29 <= wait_until <= time.time() + 31
+
+    snapshot = forwarder.get_channel_health_snapshot()
+    assert snapshot["demo"]["status"] == "flood_wait"
+    assert snapshot["demo"]["last_error"] == "FloodWait (30s)"
+    assert snapshot["demo"]["flood_wait_until"] == wait_until
+    assert 28 <= snapshot["demo"]["flood_wait_remaining_sec"] <= 31
+
+    real_fetch = forwarder._fetch_channel_messages
+    forwarder._fetch_channel_messages = AsyncMock(side_effect=real_fetch)
+    forwarder_module.logger.warning.reset_mock()
+    await forwarder.check_updates(force=True)
+    forwarder._fetch_channel_messages.assert_not_awaited()
+    assert any(
+        "FloodWait" in str(call.args[0]) and "跳过本轮拉取" in str(call.args[0])
+        for call in forwarder_module.logger.warning.call_args_list
+    )
+
+    forwarder._channel_flood_wait_until["demo"] = time.time() - 1
+    state["mode"] = "ok"
+    await forwarder.check_updates(force=True)
+    forwarder._fetch_channel_messages.assert_awaited_once()
+    assert "demo" not in forwarder._channel_flood_wait_until
+    ok_snapshot = forwarder.get_channel_health_snapshot()
+    assert ok_snapshot["demo"]["status"] == "ok"
+    assert ok_snapshot["demo"]["last_error"] == ""
+    assert ok_snapshot["demo"]["last_success_at"] is not None
+    assert ok_snapshot["demo"]["flood_wait_remaining_sec"] == 0
+    last_success_at = ok_snapshot["demo"]["last_success_at"]
+
+    state["mode"] = "error"
+    assert await real_fetch("demo", None, 10) == []
+    error_snapshot = forwarder.get_channel_health_snapshot()
+    assert error_snapshot["demo"]["status"] == "error"
+    assert error_snapshot["demo"]["last_error"] == "channel unavailable"
+    assert error_snapshot["demo"]["last_success_at"] == last_success_at
+    assert error_snapshot["demo"]["flood_wait_remaining_sec"] == 0
+
+    forwarder._channel_health["idle_chan"] = {
+        "status": "flood_wait",
+        "last_checked_at": 1.0,
+        "last_success_at": None,
+        "last_error": "FloodWait (5s)",
+        "flood_wait_until": 10.0,
+    }
+    forwarder._channel_flood_wait_until["idle_chan"] = 10.0
+    forwarder._channel_health["was_ok"] = {
+        "status": "flood_wait",
+        "last_checked_at": 1.0,
+        "last_success_at": 5.0,
+        "last_error": "FloodWait (5s)",
+        "flood_wait_until": 10.0,
+    }
+    expired_snapshot = forwarder.get_channel_health_snapshot(now=20.0)
+    assert expired_snapshot["idle_chan"]["status"] == "idle"
+    assert expired_snapshot["idle_chan"]["flood_wait_until"] == 0.0
+    assert expired_snapshot["idle_chan"]["flood_wait_remaining_sec"] == 0.0
+    assert expired_snapshot["was_ok"]["status"] == "ok"
+    assert forwarder._channel_health["idle_chan"]["status"] == "flood_wait"
 
 
 @pytest.mark.asyncio

@@ -43,7 +43,7 @@ from .qq_media import (
     map_path_with_config,
     should_merge_batch_nodes,
 )
-from .qq_onebot import QQOneBotAdapter
+from .qq_onebot import OneBotMediaCache, QQOneBotAdapter
 from .qq_reply_preview import (
     build_reply_preview,
     get_sender_display_name,
@@ -144,16 +144,22 @@ class QQSender:
         self.platform_id = None  # 动态捕获的平台 ID
         self.bot = None  # 动态捕获的 bot 实例
         self.node_name = None  # 合并转发消息时显示的 bot 昵称
-        self._bot_identity_cache_key: tuple[object, int | None] | None = None
+        self._bot_identity_cache_platform_id: object | None = None
+        self._bot_identity_cache_bot: object | None = None
         self._bot_identity_cache: tuple[int, str] | None = None
-        self._bot_login_info_cache: tuple[int, object] | None = None
+        self._bot_login_info_cache_platform_id: object | None = None
+        self._bot_login_info_cache_bot: object | None = None
+        self._bot_login_info_cache: object | None = None
         self._target_circuit: dict[str, dict[str, float | int]] = {}
         self._debug_override: dict[str, bool] = {}
         self._log_policy = QQLogPolicy(self._debug_enabled)
 
     def _invalidate_bot_identity_cache(self, *, clear_node_name: bool = False):
-        self._bot_identity_cache_key = None
+        self._bot_identity_cache_platform_id = None
+        self._bot_identity_cache_bot = None
         self._bot_identity_cache = None
+        self._bot_login_info_cache_platform_id = None
+        self._bot_login_info_cache_bot = None
         self._bot_login_info_cache = None
         if clear_node_name:
             self.node_name = None
@@ -165,9 +171,18 @@ class QQSender:
 
         try:
             # 优先从登录信息获取
-            info = await bot.get_login_info()
+            login_info_cached = (
+                self._bot_login_info_cache_platform_id == self.platform_id
+                and self._bot_login_info_cache_bot is bot
+            )
+            if login_info_cached:
+                info = self._bot_login_info_cache
+            else:
+                info = await bot.get_login_info()
             if info is not None:
-                self._bot_login_info_cache = (id(bot), info)
+                self._bot_login_info_cache_platform_id = self.platform_id
+                self._bot_login_info_cache_bot = bot
+                self._bot_login_info_cache = info
             if info and (nickname := info.get("nickname")):
                 self.node_name = str(nickname)
                 logger.debug(f"[QQSender] 获取到 bot 昵称: {self.node_name}")
@@ -262,8 +277,17 @@ class QQSender:
             self._message_chain_local_file_size(components)
         )
 
-    def _send_with_source(self, source_channel: str):
-        return partial(self._send_with_timeout, source_channel=source_channel)
+    def _send_with_source(
+        self,
+        source_channel: str,
+        *,
+        media_cache: OneBotMediaCache | None = None,
+    ):
+        return partial(
+            self._send_with_timeout,
+            source_channel=source_channel,
+            media_cache=media_cache,
+        )
 
     async def _send_with_timeout(
         self,
@@ -273,6 +297,7 @@ class QQSender:
         send_kind: SendKind,
         timeout_sec: float | None = None,
         source_channel: str = "",
+        media_cache: OneBotMediaCache | None = None,
     ) -> list[str]:
         started_at = time.monotonic()
         components = list(getattr(message_chain, "chain", []))
@@ -290,6 +315,7 @@ class QQSender:
             self.bot,
             self.config,
             self.recall_registry,
+            media_cache=media_cache,
         )
 
         async def fallback_send(fallback_components: list[object]) -> object:
@@ -355,8 +381,12 @@ class QQSender:
         unified_msg_origin: str,
         target_session: str,
         source_channel: str = "",
+        media_cache: OneBotMediaCache | None = None,
     ) -> bool:
-        send_message_with_source = self._send_with_source(source_channel)
+        send_message_with_source = self._send_with_source(
+            source_channel,
+            media_cache=media_cache,
+        )
         forward_cfg = self.config.get("forward_config", {})
         return await handle_file_send_failure(
             forward_cfg=forward_cfg,
@@ -413,11 +443,16 @@ class QQSender:
         allow_forward_nodes: bool = True,
         source_channel: str = "",
         album_merge_enabled: bool = True,
+        media_cache: OneBotMediaCache | None = None,
     ) -> None:
-        send_message_with_source = self._send_with_source(source_channel)
+        send_message_with_source = self._send_with_source(
+            source_channel,
+            media_cache=media_cache,
+        )
         handle_file_send_failure_with_source = partial(
             self._handle_file_send_failure,
             source_channel=source_channel,
+            media_cache=media_cache,
         )
 
         await send_processed_batch(
@@ -617,16 +652,16 @@ class QQSender:
         if bot and not self.bot:
             self.bot = bot
 
-        identity_key = (
-            self.platform_id,
-            id(bot) if bot is not None else None,
-        )
-        cached_key = getattr(self, "_bot_identity_cache_key", None)
         cached_identity = getattr(self, "_bot_identity_cache", None)
-        if cached_key is not None and cached_key != identity_key:
+        identity_cache_valid = (
+            cached_identity is not None
+            and self._bot_identity_cache_platform_id == self.platform_id
+            and self._bot_identity_cache_bot is bot
+        )
+        if cached_identity is not None and not identity_cache_valid:
             self._invalidate_bot_identity_cache(clear_node_name=True)
             cached_identity = None
-        if cached_identity is not None and cached_identity[0] > 0:
+        if identity_cache_valid and cached_identity[0] > 0:
             return cached_identity
 
         self_id = 0
@@ -635,18 +670,24 @@ class QQSender:
         ) or "AstrBot"
         if bot:
             try:
-                login_info = getattr(self, "_bot_login_info_cache", None)
-                if login_info is not None and login_info[0] == id(bot):
-                    info = login_info[1]
+                login_info_cached = (
+                    self._bot_login_info_cache_platform_id == self.platform_id
+                    and self._bot_login_info_cache_bot is bot
+                )
+                if login_info_cached:
+                    info = self._bot_login_info_cache
                 else:
                     info = await bot.get_login_info()
-                    self._bot_login_info_cache = (id(bot), info)
+                    self._bot_login_info_cache_platform_id = self.platform_id
+                    self._bot_login_info_cache_bot = bot
+                    self._bot_login_info_cache = info
                 self_id = info.get("user_id", 0) if info else 0
             except Exception as e:
                 logger.error(f"[QQSender] 获取 bot 详细信息失败: {e}")
         identity = (self_id, node_name)
         if self_id > 0:
-            self._bot_identity_cache_key = identity_key
+            self._bot_identity_cache_platform_id = self.platform_id
+            self._bot_identity_cache_bot = bot
             self._bot_identity_cache = identity
         else:
             self._invalidate_bot_identity_cache()
@@ -800,12 +841,17 @@ class QQSender:
                 f"[QQSender] 本次 {len(processed_batches)} 个逻辑单元 >= 阈值 {qq_merge_threshold}，转为整组合并转发"
             )
 
+        media_cache = OneBotMediaCache()
         send_processed_batch_with_source = partial(
             self._send_processed_batch,
             source_channel=src_channel,
             album_merge_enabled=album_merge_enabled,
+            media_cache=media_cache,
         )
-        send_message_with_source = self._send_with_source(src_channel)
+        send_message_with_source = self._send_with_source(
+            src_channel,
+            media_cache=media_cache,
+        )
         try:
             dispatch_result = await dispatch_processed_batches_to_targets(
                 context_target_sessions=context_target_sessions,
@@ -835,6 +881,7 @@ class QQSender:
             target_failures = dispatch_result.target_failures
             deferred_batch_indexes = dispatch_result.deferred_batch_indexes
         finally:
+            media_cache.clear()
             self._cleanup_processed_batches(processed_batches)
 
         return self._build_send_summary(

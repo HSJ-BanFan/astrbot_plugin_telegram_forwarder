@@ -30,15 +30,92 @@ from .qq_types import SendKind
 FallbackSendFn = Callable[[list[object]], Awaitable[object]]
 
 
-async def component_to_onebot_dict(component: object) -> dict:
+class OneBotMediaCache:
+    """Coalesce base64 serialization for shared media within one send cycle."""
+
+    def __init__(self) -> None:
+        self._values: dict[tuple[str, str], str] = {}
+        self._inflight: dict[tuple[str, str], asyncio.Task[str]] = {}
+
+    def clear(self) -> None:
+        for task in tuple(self._inflight.values()):
+            if not task.done():
+                task.cancel()
+        self._inflight.clear()
+        self._values.clear()
+
+    async def get_or_encode(
+        self,
+        key: tuple[str, str],
+        encode_fn: Callable[[], Awaitable[str]],
+    ) -> str:
+        if key in self._values:
+            return self._values[key]
+
+        task = self._inflight.get(key)
+        if task is None:
+            created_task: asyncio.Task[str] | None = None
+
+            async def _encode() -> str:
+                try:
+                    encoded = await encode_fn()
+                    value = encoded if isinstance(encoded, str) else str(encoded)
+                    self._values[key] = value
+                    return value
+                finally:
+                    if (
+                        created_task is not None
+                        and self._inflight.get(key) is created_task
+                    ):
+                        self._inflight.pop(key, None)
+
+            created_task = asyncio.create_task(_encode())
+            task = created_task
+            self._inflight[key] = task
+
+            def _consume_exception(done_task: asyncio.Future[str]) -> None:
+                if not done_task.cancelled():
+                    done_task.exception()
+
+            task.add_done_callback(_consume_exception)
+
+        return await asyncio.shield(task)
+
+
+def _component_media_cache_key(
+    component: object, component_name: str
+) -> tuple[str, str] | None:
+    for attr_name in ("_tgf_source_path", "path", "file"):
+        value = getattr(component, attr_name, None)
+        if isinstance(value, str) and value and "base64://" not in value:
+            return component_name, value
+    return None
+
+
+async def component_to_onebot_dict(
+    component: object,
+    *,
+    media_cache: OneBotMediaCache | None = None,
+) -> dict:
     """Convert one AstrBot component to a OneBot message segment."""
     component_name = type(component).__name__
     if component_name in {"Image", "Record"}:
         convert_to_base64 = getattr(component, "convert_to_base64", None)
         if convert_to_base64 is not None:
-            encoded = convert_to_base64()
-            if inspect.isawaitable(encoded):
-                encoded = await encoded
+            async def encode_component() -> str:
+                encoded = convert_to_base64()
+                if inspect.isawaitable(encoded):
+                    encoded = await encoded
+                return encoded if isinstance(encoded, str) else str(encoded)
+
+            cache_key = _component_media_cache_key(component, component_name)
+            if media_cache is not None and cache_key is not None:
+                encoded = await media_cache.get_or_encode(
+                    cache_key,
+                    encode_component,
+                )
+            else:
+                encoded = await encode_component()
             return {
                 "type": component_name.lower(),
                 "data": {"file": f"base64://{encoded}"},
@@ -161,10 +238,12 @@ class QQOneBotAdapter:
         bot: object | None,
         config: object,
         recall_registry: RecallRegistry | None,
+        media_cache: OneBotMediaCache | None = None,
     ) -> None:
         self.bot = bot
         self.config = config
         self.recall_registry = recall_registry
+        self.media_cache = media_cache
 
     async def recall(self, receipt: SendReceipt) -> None:
         """Recall one QQ message through the bot that produced its receipt."""
@@ -267,7 +346,10 @@ class QQOneBotAdapter:
                     and not str(getattr(component, "text", "")).strip()
                 ):
                     continue
-                payload = await component_to_onebot_dict(component)
+                payload = await component_to_onebot_dict(
+                    component,
+                    media_cache=self.media_cache,
+                )
                 messages.append(payload)
                 if type(component).__name__ in {"At", "AtAll"}:
                     messages.append({"type": "text", "data": {"text": " "}})
@@ -277,7 +359,10 @@ class QQOneBotAdapter:
 
         async def send_forward(component: object) -> None:
             component_name = type(component).__name__
-            payload = await component_to_onebot_dict(component)
+            payload = await component_to_onebot_dict(
+                component,
+                media_cache=self.media_cache,
+            )
             if component_name == "Node":
                 payload = {"messages": [payload]}
             await send_action_payload(forward_action, **payload)

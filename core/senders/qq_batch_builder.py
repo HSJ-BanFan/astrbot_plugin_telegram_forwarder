@@ -5,6 +5,7 @@
 这样发送器后续只需要关心“怎么发”，而不必重复处理“怎么组装”。
 """
 
+import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, TypedDict
@@ -21,6 +22,7 @@ from astrbot.api.message_components import (
 )
 
 from ...common.text_tools import clean_telegram_text, is_numeric_channel_id
+from .qq_send_prep import positive_int
 
 if TYPE_CHECKING:
     from .qq import QQSender
@@ -170,6 +172,11 @@ async def build_processed_batches(
     processed_batches = []
     target_failures: dict[int, str] = {}
     header_added = False
+    forward_cfg = sender.config.get("forward_config", {})
+    download_concurrency = min(
+        8,
+        positive_int(forward_cfg.get("media_download_concurrency", 3), 3),
+    )
 
     for batch_index, msgs in enumerate(real_batches):
         all_local_files = []
@@ -181,7 +188,8 @@ async def build_processed_batches(
             reply_preview_cache = await sender._prefetch_reply_previews(
                 msgs, src_channel, strip_links=strip_links
             )
-            for i, msg in enumerate(msgs):
+            def assemble_message(msg: Message, files: list[str]) -> None:
+                nonlocal header_added, batch_header_added
                 current_node_components = []
                 text_parts = []
                 if msg.text:
@@ -190,25 +198,10 @@ async def build_processed_batches(
                         text_parts.append(cleaned)
 
                 media_components = []
-                has_any_attachment = False
-                msg_max_size = getattr(msg, "_max_file_size", 0)
-                expects_media = message_expects_downloadable_media(msg)
-                files = await sender.downloader.download_media(
-                    msg, max_size_mb=msg_max_size
-                )
-                if expects_media and not files:
-                    media_download_failed = True
-                    logger.warning(
-                        f"[QQSender] 消息 {getattr(msg, 'id', '?')} 媒体下载失败，"
-                        "跳过整条（不发送纯文字 caption）"
-                    )
-                    continue
                 for fpath in files:
-                    all_local_files.append(fpath)
-                    has_any_attachment = True
                     media_components.extend(sender._dispatch_media_file(fpath))
 
-                should_exclude_text = exclude_text_on_media and has_any_attachment
+                should_exclude_text = exclude_text_on_media and bool(files)
 
                 reply_header = getattr(msg, "reply_to", None)
                 reply_id = getattr(reply_header, "reply_to_msg_id", None)
@@ -266,6 +259,106 @@ async def build_processed_batches(
                         if add_header_this_time:
                             header_added = True
                             batch_header_added = True
+
+            if len(msgs) > 1 and download_concurrency > 1:
+                download_semaphore = asyncio.Semaphore(download_concurrency)
+
+                async def download_one(msg: Message) -> list[str]:
+                    async with download_semaphore:
+                        return await sender.downloader.download_media(
+                            msg, max_size_mb=getattr(msg, "_max_file_size", 0)
+                        )
+
+                download_tasks = [
+                    asyncio.create_task(download_one(msg)) for msg in msgs
+                ]
+                task_indexes = {
+                    task: index for index, task in enumerate(download_tasks)
+                }
+
+                def collect_finished_files() -> list[str]:
+                    collected: list[str] = []
+                    for task in download_tasks:
+                        if task.cancelled():
+                            continue
+                        try:
+                            if task.exception() is not None:
+                                continue
+                            files = task.result()
+                        except asyncio.CancelledError:
+                            continue
+                        if files:
+                            collected.extend(files)
+                    return collected
+
+                failure_type: str | None = None
+                pending = set(download_tasks)
+                try:
+                    while pending and failure_type is None:
+                        done, pending = await asyncio.wait(
+                            pending, return_when=asyncio.FIRST_COMPLETED
+                        )
+                        for task in sorted(done, key=task_indexes.__getitem__):
+                            index = task_indexes[task]
+                            try:
+                                files = task.result()
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as exc:
+                                failure_type = sender._classify_send_error(exc)
+                                logger.error(
+                                    f"[QQSender] 预处理消息批次异常: {exc}"
+                                )
+                                break
+                            if (
+                                message_expects_downloadable_media(msgs[index])
+                                and not files
+                            ):
+                                failure_type = "media_download_failed"
+                                logger.warning(
+                                    f"[QQSender] 消息 {getattr(msgs[index], 'id', '?')} 媒体下载失败，"
+                                    "跳过整条（不发送纯文字 caption）"
+                                )
+                                break
+
+                    if failure_type is not None and pending:
+                        for task in pending:
+                            task.cancel()
+                        await asyncio.gather(*pending, return_exceptions=True)
+                except asyncio.CancelledError:
+                    for task in download_tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*download_tasks, return_exceptions=True)
+                    sender._cleanup_files(collect_finished_files())
+                    raise
+
+                if failure_type is not None:
+                    sender._cleanup_files(collect_finished_files())
+                    header_added = header_added_before_batch
+                    target_failures.setdefault(batch_index, failure_type)
+                    continue
+
+                files_by_index = [task.result() for task in download_tasks]
+                all_local_files.extend(
+                    fpath for files in files_by_index for fpath in files
+                )
+                for msg, files in zip(msgs, files_by_index):
+                    assemble_message(msg, files)
+            else:
+                for msg in msgs:
+                    files = await sender.downloader.download_media(
+                        msg, max_size_mb=getattr(msg, "_max_file_size", 0)
+                    )
+                    if message_expects_downloadable_media(msg) and not files:
+                        media_download_failed = True
+                        logger.warning(
+                            f"[QQSender] 消息 {getattr(msg, 'id', '?')} 媒体下载失败，"
+                            "跳过整条（不发送纯文字 caption）"
+                        )
+                        continue
+                    all_local_files.extend(files)
+                    assemble_message(msg, files)
 
             if media_download_failed:
                 # 一个逻辑批次必须原子发送。若只发送成功构建的部分，发送汇总会把

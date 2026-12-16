@@ -349,6 +349,59 @@ async def test_download_media_materializes_prefetched_image_by_magic_or_ext(
 
 
 @pytest.mark.asyncio
+async def test_download_media_reuses_prefetched_image_document_and_honors_max_size(
+    tmp_path,
+):
+    module = load_downloader_module()
+    client = MagicMock()
+    client.download_media = AsyncMock(
+        side_effect=AssertionError("prefetched document must not hit Telegram")
+    )
+    downloader = module.MediaDownloader(client, tmp_path, retry_delay_sec=0)
+    payload = b"RIFF\x00\x00\x00\x00WEBPdocument"
+    msg = SimpleNamespace(
+        id=80,
+        media=object(),
+        sticker=False,
+        photo=None,
+        video=None,
+        audio=None,
+        voice=None,
+        document=object(),
+        file=SimpleNamespace(ext=".webp", size=len(payload), mime_type="image/webp"),
+    )
+    downloader.register_prefetched_image(msg, payload)
+
+    files = await downloader.download_media(msg, max_size_mb=1)
+
+    assert len(files) == 1
+    path = Path(files[0])
+    assert path.suffix == ".webp"
+    assert path.read_bytes() == payload
+    client.download_media.assert_not_awaited()
+
+    oversized = SimpleNamespace(
+        id=81,
+        media=object(),
+        sticker=False,
+        photo=None,
+        video=None,
+        audio=None,
+        voice=None,
+        document=object(),
+        file=SimpleNamespace(
+            ext=".jpg",
+            size=2 * 1024 * 1024,
+            mime_type="image/jpeg",
+        ),
+    )
+    downloader.register_prefetched_image(oversized, b"\xff\xd8\xffpayload")
+
+    assert await downloader.download_media(oversized, max_size_mb=1) == []
+    client.download_media.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_prefetched_image_cache_uses_unique_paths_and_clears(tmp_path):
     module = load_downloader_module()
     client = MagicMock()

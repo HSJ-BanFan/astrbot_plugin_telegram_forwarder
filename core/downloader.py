@@ -235,8 +235,12 @@ class MediaDownloader:
         local_files = []
 
         prefetched_key = self._prefetched_image_key(msg)
-        has_prefetched_image = bool(
-            msg.photo and prefetched_key in self._prefetched_images
+        mime_type = str(
+            getattr(getattr(msg, "file", None), "mime_type", "") or ""
+        )
+        is_prefetched_image = bool(msg.photo) or mime_type.startswith("image/")
+        has_prefetched_image = (
+            is_prefetched_image and prefetched_key in self._prefetched_images
         )
         if not msg.media and not has_prefetched_image:
             return local_files
@@ -258,7 +262,7 @@ class MediaDownloader:
 
         prefetched_image = (
             self._prefetched_images.get(prefetched_key)
-            if msg.photo
+            if is_prefetched_image
             else None
         )
 

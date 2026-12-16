@@ -19,6 +19,7 @@ from astrbot.api.message_components import File, Node, Nodes, Record, Video
 
 from .qq_batch_builder import ProcessedBatchData
 from .qq_media import _patch_file_to_dict, should_flatten_album_nodes
+from .qq_send_prep import positive_int
 from .qq_types import SendMessageFn
 
 PROBABLE_DELIVERY_ERROR_TYPES = {"sendmsg_confirmation_timeout"}
@@ -139,9 +140,11 @@ async def dispatch_processed_batches_to_targets(
     - 连续失败达到阈值后对当前目标快速止损
     """
 
-    for target_session in context_target_sessions:
-        if not target_session:
-            continue
+    async def _dispatch_single_target(
+        target_session: str,
+    ) -> tuple[dict[int, str], set[int]]:
+        local_failures: dict[int, str] = {}
+        local_deferred: set[int] = set()
         lock = get_lock(target_session)
         async with lock:
             now_ts = time.time()
@@ -152,12 +155,12 @@ async def dispatch_processed_batches_to_targets(
                     if target_session not in target_successes.get(batch_index, set())
                 }
                 if not pending_batch_indexes:
-                    continue
+                    return local_failures, local_deferred
                 logger.warning(
                     f"[QQSender] 目标 {target_session} 熔断冷却中，跳过本轮发送"
                 )
-                deferred_batch_indexes.update(pending_batch_indexes)
-                continue
+                local_deferred.update(pending_batch_indexes)
+                return local_failures, local_deferred
 
             unified_msg_origin = target_session
 
@@ -242,7 +245,7 @@ async def dispatch_processed_batches_to_targets(
                                     )
                                     continue
                                 chunk_failed = True
-                                target_failures.setdefault(
+                                local_failures.setdefault(
                                     batch_index,
                                     error_type,
                                 )
@@ -427,7 +430,7 @@ async def dispatch_processed_batches_to_targets(
                                     await asyncio.sleep(chunk_delay)
                                 continue
                             chunk_failed = True
-                            target_failures.setdefault(
+                            local_failures.setdefault(
                                 batch_index,
                                 error_type,
                             )
@@ -499,7 +502,7 @@ async def dispatch_processed_batches_to_targets(
                             await asyncio.sleep(1)
                             continue
                         consecutive_failures += 1
-                        target_failures.setdefault(
+                        local_failures.setdefault(
                             batch_index,
                             error_type,
                         )
@@ -515,6 +518,45 @@ async def dispatch_processed_batches_to_targets(
                                 f"[QQSender] 目标 {target_session} 连续失败 {consecutive_failures} 次，停止本目标后续批次"
                             )
                             break
+
+        return local_failures, local_deferred
+
+    target_concurrency = min(
+        8, positive_int(forward_cfg.get("qq_target_send_concurrency", 3), 3)
+    )
+    valid_targets = [
+        target_session for target_session in context_target_sessions if target_session
+    ]
+    target_results: list[tuple[dict[int, str], set[int]]] = []
+    if len(valid_targets) <= 1 or target_concurrency <= 1:
+        for target_session in valid_targets:
+            target_results.append(await _dispatch_single_target(target_session))
+    else:
+        target_semaphore = asyncio.Semaphore(target_concurrency)
+
+        async def _dispatch_bounded(
+            target_session: str,
+        ) -> tuple[dict[int, str], set[int]]:
+            async with target_semaphore:
+                return await _dispatch_single_target(target_session)
+
+        tasks = [
+            asyncio.create_task(_dispatch_bounded(target_session))
+            for target_session in valid_targets
+        ]
+        try:
+            target_results = list(await asyncio.gather(*tasks))
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
+    for local_failures, local_deferred in target_results:
+        for batch_index, error_type in local_failures.items():
+            target_failures.setdefault(batch_index, error_type)
+        deferred_batch_indexes.update(local_deferred)
 
     return DispatchResult(
         target_successes=target_successes,

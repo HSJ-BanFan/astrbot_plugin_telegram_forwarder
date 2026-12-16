@@ -2314,6 +2314,38 @@ class TestVideoBatchSending:
 
 
 class TestQQBatchBuilder:
+    @staticmethod
+    def _make_media_msg(msg_id, text=""):
+        return SimpleNamespace(
+            id=msg_id,
+            text=text,
+            reply_to=None,
+            _max_file_size=0,
+            media=object(),
+            photo=object(),
+            video=None,
+            audio=None,
+            voice=None,
+            file=None,
+            sticker=None,
+        )
+
+    @staticmethod
+    def _make_plain_msg(msg_id, text=""):
+        return SimpleNamespace(
+            id=msg_id,
+            text=text,
+            reply_to=None,
+            _max_file_size=0,
+            media=None,
+            photo=None,
+            video=None,
+            audio=None,
+            voice=None,
+            file=None,
+            sticker=None,
+        )
+
     @pytest.mark.asyncio
     async def test_build_processed_batches_preserves_header_text_media_and_files(
         self, sender, qq_module
@@ -2498,6 +2530,235 @@ class TestQQBatchBuilder:
         assert result.target_failures == {0: "media_download_failed"}
         sender._cleanup_files.assert_called_once_with(["/tmp/photo2.jpg"])
 
+    @pytest.mark.asyncio
+    async def test_build_downloads_concurrently_bounded_and_preserves_order(
+        self, sender, qq_module
+    ):
+        sender.config = {"forward_config": {"media_download_concurrency": 2}}
+        sender._prefetch_reply_previews = AsyncMock(return_value={})
+        sender._dispatch_media_file = lambda path: [
+            qq_module.Image.fromFileSystem(path)
+        ]
+        msgs = [
+            self._make_media_msg(index, f"m{index}") for index in (1, 2, 3, 4)
+        ]
+        started = {msg.id: asyncio.Event() for msg in msgs}
+        finish = {msg.id: asyncio.Event() for msg in msgs}
+        completion_order = []
+        active = 0
+        max_active = 0
+
+        async def download_media(msg, max_size_mb=0):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            started[msg.id].set()
+            await finish[msg.id].wait()
+            active -= 1
+            completion_order.append(msg.id)
+            return [f"/tmp/{msg.id}.png"]
+
+        sender.downloader.download_media = download_media
+        task = asyncio.create_task(
+            qq_module.build_processed_batches(
+                sender=sender,
+                real_batches=[msgs],
+                src_channel="demo",
+                display_name="demo",
+                involved_channels=None,
+                strip_links=False,
+                exclude_text_on_media=False,
+            )
+        )
+        try:
+            await asyncio.wait_for(started[1].wait(), timeout=1)
+            await asyncio.wait_for(started[2].wait(), timeout=1)
+            await asyncio.sleep(0.01)
+            assert max_active == 2
+            assert not started[3].is_set()
+
+            finish[2].set()
+            await asyncio.wait_for(started[3].wait(), timeout=1)
+            finish[3].set()
+            await asyncio.wait_for(started[4].wait(), timeout=1)
+            finish[4].set()
+            await asyncio.sleep(0.01)
+            assert max_active == 2
+            finish[1].set()
+            result = await asyncio.wait_for(task, timeout=1)
+        finally:
+            for event in finish.values():
+                event.set()
+
+        assert completion_order == [2, 3, 4, 1]
+        assert max_active == 2
+        assert result.target_failures == {}
+        nodes_data = result.processed_batches[0]["nodes_data"]
+        assert len(nodes_data) == 4
+        for expected_index, node in enumerate(nodes_data, 1):
+            texts = [
+                component.text
+                for component in node
+                if hasattr(component, "text")
+            ]
+            images = [
+                component
+                for component in node
+                if type(component).__name__ == "Image"
+            ]
+            assert any(f"m{expected_index}" in text for text in texts)
+            assert len(images) == 1
+            assert images[0].value == f"/tmp/{expected_index}.png"
+            has_header = any("From @demo:" in text for text in texts)
+            assert has_header is (expected_index == 1)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("failure_mode", "expected_error"),
+        [
+            ("empty", "media_download_failed"),
+            ("exception", "send_failed"),
+        ],
+    )
+    async def test_build_concurrent_failure_cancels_and_cleans_up_all_files(
+        self, sender, qq_module, failure_mode, expected_error
+    ):
+        sender.config = {"forward_config": {"media_download_concurrency": 2}}
+        sender._prefetch_reply_previews = AsyncMock(return_value={})
+        sender._dispatch_media_file = lambda path: [
+            qq_module.Image.fromFileSystem(path)
+        ]
+        sender._cleanup_files = MagicMock()
+        msgs = [self._make_media_msg(index) for index in (1, 2, 3)]
+        first_finished = asyncio.Event()
+        in_flight_cancelled = asyncio.Event()
+
+        async def download_media(msg, max_size_mb=0):
+            if msg.id == 1:
+                first_finished.set()
+                return ["/tmp/completed.png"]
+            if msg.id == 2:
+                try:
+                    await asyncio.sleep(60)
+                except asyncio.CancelledError:
+                    in_flight_cancelled.set()
+                    raise
+            await first_finished.wait()
+            if failure_mode == "empty":
+                return []
+            raise RuntimeError("download exploded")
+
+        sender.downloader.download_media = download_media
+
+        result = await qq_module.build_processed_batches(
+            sender=sender,
+            real_batches=[msgs],
+            src_channel="demo",
+            display_name="demo",
+            involved_channels=None,
+            strip_links=False,
+            exclude_text_on_media=False,
+        )
+
+        assert result.processed_batches == []
+        assert result.target_failures == {0: expected_error}
+        assert in_flight_cancelled.is_set()
+        sender._cleanup_files.assert_called_once_with(["/tmp/completed.png"])
+
+    @pytest.mark.asyncio
+    async def test_build_concurrent_failure_restores_mixed_header_state(
+        self, sender, qq_module
+    ):
+        sender.config = {"forward_config": {"media_download_concurrency": 2}}
+        sender._prefetch_reply_previews = AsyncMock(return_value={})
+        sender._dispatch_media_file = lambda path: [
+            qq_module.Image.fromFileSystem(path)
+        ]
+        sender._cleanup_files = MagicMock()
+
+        async def download_media(msg, max_size_mb=0):
+            if msg.id == 21:
+                return []
+            return [f"/tmp/{msg.id}.png"]
+
+        sender.downloader.download_media = download_media
+        result = await qq_module.build_processed_batches(
+            sender=sender,
+            real_batches=[
+                [
+                    self._make_plain_msg(10, "before"),
+                    self._make_plain_msg(11, "before-2"),
+                ],
+                [self._make_media_msg(20), self._make_media_msg(21)],
+                [self._make_plain_msg(30, "after")],
+            ],
+            src_channel="demo",
+            display_name="demo",
+            involved_channels=["chan-a", "chan-b"],
+            strip_links=False,
+            exclude_text_on_media=False,
+        )
+
+        assert [batch["batch_index"] for batch in result.processed_batches] == [0, 2]
+        assert result.target_failures == {1: "media_download_failed"}
+        after_texts = [
+            component.text
+            for node in result.processed_batches[1]["nodes_data"]
+            for component in node
+            if hasattr(component, "text")
+        ]
+        assert not any("From @chan" in text for text in after_texts)
+        sender._cleanup_files.assert_called_once_with(["/tmp/20.png"])
+
+    @pytest.mark.asyncio
+    async def test_build_concurrent_external_cancellation_cleans_up_and_propagates(
+        self, sender, qq_module
+    ):
+        sender.config = {"forward_config": {"media_download_concurrency": 2}}
+        sender._prefetch_reply_previews = AsyncMock(return_value={})
+        sender._dispatch_media_file = lambda path: [
+            qq_module.Image.fromFileSystem(path)
+        ]
+        sender._cleanup_files = MagicMock()
+        msgs = [self._make_media_msg(1), self._make_media_msg(2)]
+        first_returned = asyncio.Event()
+        second_started = asyncio.Event()
+        second_cancelled = asyncio.Event()
+
+        async def download_media(msg, max_size_mb=0):
+            if msg.id == 1:
+                first_returned.set()
+                return ["/tmp/first.png"]
+            second_started.set()
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                second_cancelled.set()
+                raise
+
+        sender.downloader.download_media = download_media
+        task = asyncio.create_task(
+            qq_module.build_processed_batches(
+                sender=sender,
+                real_batches=[msgs],
+                src_channel="demo",
+                display_name="demo",
+                involved_channels=None,
+                strip_links=False,
+                exclude_text_on_media=False,
+            )
+        )
+        await asyncio.wait_for(first_returned.wait(), timeout=1)
+        await asyncio.wait_for(second_started.wait(), timeout=1)
+        await asyncio.sleep(0)
+        task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert second_cancelled.is_set()
+        sender._cleanup_files.assert_called_once_with(["/tmp/first.png"])
+
 
 class TestReplyPreviewIntegration:
     @pytest.mark.asyncio
@@ -2613,6 +2874,12 @@ class TestSendHelperExtraction:
                 "target_circuit_cooldown_sec": None,
             }
         ) == (1, 2, 300)
+
+    def test_positive_int_handles_non_finite_and_non_positive_values(self, qq_module):
+        assert qq_module.positive_int(float("inf"), 3) == 3
+        assert qq_module.positive_int(float("nan"), 3) == 3
+        assert qq_module.positive_int(0, 3) == 1
+        assert qq_module.positive_int("4", 3) == 4
 
     def test_module_export_flatten_batches(self, qq_module):
         batches = [["a"], [["b"], ["c"]], ["d"]]
@@ -3703,6 +3970,8 @@ class TestBotIdentityCache:
         assert await sender._resolve_bot_send_identity() == (101, "A")
         first_calls = bot1.get_login_info.await_count
         assert first_calls == 1
+        assert sender._bot_identity_cache_bot is bot1
+        assert sender._bot_login_info_cache_bot is bot1
         assert await sender._resolve_bot_send_identity() == (101, "A")
         assert bot1.get_login_info.await_count == first_calls
 
@@ -3714,6 +3983,8 @@ class TestBotIdentityCache:
         sender.bot = bot2
         assert await sender._resolve_bot_send_identity() == (202, "B")
         assert sender.node_name == "B"
+        assert sender._bot_identity_cache_bot is bot2
+        assert sender._bot_login_info_cache_bot is bot2
         second_calls = bot2.get_login_info.await_count
         assert second_calls == 1
         assert await sender._resolve_bot_send_identity() == (202, "B")
@@ -3728,3 +3999,155 @@ class TestBotIdentityCache:
         assert sender.node_name == "B2"
         assert bot2.get_login_info.await_count == second_calls + 1
         assert bot1.get_login_info.await_count == first_calls
+
+
+class TestOneBotMediaCache:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("component_name", ["Image", "Record"])
+    async def test_concurrent_target_sends_encode_shared_media_once(
+        self, qq_module, component_name
+    ):
+        encode_calls = 0
+        encode_started = asyncio.Event()
+        release_encode = asyncio.Event()
+
+        async def convert_to_base64(_self):
+            nonlocal encode_calls
+            encode_calls += 1
+            encode_started.set()
+            await release_encode.wait()
+            return "encoded-payload"
+
+        component_type = type(
+            component_name,
+            (),
+            {
+                "_tgf_source_path": "/tmp/shared-media.bin",
+                "convert_to_base64": convert_to_base64,
+            },
+        )
+
+        class FakeBot:
+            def __init__(self):
+                self.calls = []
+
+            async def call_action(self, action, **kwargs):
+                self.calls.append((action, kwargs))
+                return {"status": "ok"}
+
+        bot = FakeBot()
+        cache = qq_module.OneBotMediaCache()
+        adapter = qq_module.QQOneBotAdapter(bot, {}, None, media_cache=cache)
+        origins = [
+            "aiocqhttp:GroupMessage:1",
+            "aiocqhttp:GroupMessage:2",
+            "aiocqhttp:GroupMessage:3",
+        ]
+        tasks = [
+            asyncio.create_task(
+                adapter.send(
+                    origin,
+                    qq_module.MessageChain([component_type()]),
+                    target_session=origin,
+                    source_channel="source",
+                    kind="plain",
+                )
+            )
+            for origin in origins
+        ]
+        try:
+            await asyncio.wait_for(encode_started.wait(), timeout=1)
+            await asyncio.sleep(0.01)
+            assert encode_calls == 1
+        finally:
+            release_encode.set()
+
+        results = await asyncio.gather(*tasks)
+
+        assert results == [[], [], []]
+        assert encode_calls == 1
+        assert len(bot.calls) == 3
+        assert all(
+            kwargs["message"][0]
+            == {
+                "type": component_name.lower(),
+                "data": {"file": "base64://encoded-payload"},
+            }
+            for _action, kwargs in bot.calls
+        )
+
+    @pytest.mark.asyncio
+    async def test_failed_encode_is_propagated_and_not_cached(self, qq_module):
+        cache = qq_module.OneBotMediaCache()
+        attempts = 0
+
+        async def flaky_encode():
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("encode failed")
+            return "encoded-payload"
+
+        key = ("Image", "/tmp/flaky.bin")
+        with pytest.raises(RuntimeError, match="encode failed"):
+            await cache.get_or_encode(key, flaky_encode)
+
+        assert await cache.get_or_encode(key, flaky_encode) == "encoded-payload"
+        assert attempts == 2
+
+    @pytest.mark.asyncio
+    async def test_adapter_retries_conversion_after_failure_and_then_caches(
+        self, qq_module
+    ):
+        attempts = 0
+
+        async def convert_to_base64(_self):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("encode failed")
+            return "encoded-payload"
+
+        component_type = type(
+            "Image",
+            (),
+            {
+                "path": "/tmp/retry-media.bin",
+                "convert_to_base64": convert_to_base64,
+            },
+        )
+
+        class FakeBot:
+            async def call_action(self, _action, **_kwargs):
+                return {"status": "ok"}
+
+        cache = qq_module.OneBotMediaCache()
+        adapter = qq_module.QQOneBotAdapter(FakeBot(), {}, None, media_cache=cache)
+        origin = "aiocqhttp:GroupMessage:123"
+
+        first = await adapter.send(
+            origin,
+            qq_module.MessageChain([component_type()]),
+            target_session=origin,
+            source_channel="source",
+            kind="plain",
+        )
+        second = await adapter.send(
+            origin,
+            qq_module.MessageChain([component_type()]),
+            target_session=origin,
+            source_channel="source",
+            kind="plain",
+        )
+        third = await adapter.send(
+            origin,
+            qq_module.MessageChain([component_type()]),
+            target_session=origin,
+            source_channel="source",
+            kind="plain",
+        )
+
+        assert first is None
+        assert second == []
+        assert third == []
+        assert attempts == 2
