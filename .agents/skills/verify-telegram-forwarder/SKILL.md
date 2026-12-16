@@ -76,6 +76,12 @@ Legacy session-schema tests create UUID directories under ignored `.pytest_tmp/`
 The guard permits sensitive files only inside directories newly created by this process or its external synthetic data root.
 It also checks SQLite opens. Cleanup removes only recorded new test directories after confirming their resolved targets.
 The runner permits only its exact scheduled children. Test workers permit audited Git index/archive commands and Node checks with an inherited network-denying preload.
+The full pytest worker also permits the current virtual-environment Python running the repository OneBot CLI with exactly `-B -X utf8`, `--self-test`, and `--out`.
+Its cwd must resolve to the repository root, and its output must resolve inside the worker's external `pytest-temp` directory.
+The child inherits an environment-bound private Python startup file that installs the same network, file, audit, and subprocess guard before script imports.
+Only pytest's changing `PYTEST_CURRENT_TEST` field is excluded from environment equality; startup failure exits nonzero and other Python commands remain blocked.
+The worker fixes `PYTEST_VERSION` to the installed pytest version before capturing the child environment, matching pytest's own entry point.
+The audit approval compares cwd through its filesystem representation, so equivalent string and Path arguments keep the same directory restriction.
 The Node preload rejects network APIs and arbitrary child execution. This is a guard for this known test suite, not an operating-system sandbox for hostile native code or arbitrary executables.
 Run only the checked-in commands. Do not expand the process allowance to work around a blocked test.
 

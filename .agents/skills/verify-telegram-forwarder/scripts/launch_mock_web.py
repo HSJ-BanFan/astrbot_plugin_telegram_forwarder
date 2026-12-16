@@ -185,7 +185,7 @@ class NetworkGuard:
         elif event == "subprocess.Popen":
             if getattr(self.process_context, "approved", None) != (
                 args[1],
-                args[2],
+                os.fspath(args[2]) if args[2] is not None else None,
                 args[3],
             ):
                 self.deny("subprocess")
