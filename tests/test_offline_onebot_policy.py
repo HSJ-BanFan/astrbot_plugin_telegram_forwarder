@@ -4,6 +4,7 @@ import functools
 import importlib.util
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -70,7 +71,7 @@ def onebot_process(tmp_path, monkeypatch):
         yield verifier, guard, command, output, env, data_root
 
 
-@pytest.mark.parametrize("path_form", ["absolute", "relative", "path-objects", "dots"])
+@pytest.mark.parametrize("path_form", ["absolute", "relative", "path-objects", "dots", "same-executable"])
 def test_worker_guard_allows_real_onebot_self_test(onebot_process, path_form):
     _, _, command, output, env, _ = onebot_process
     cwd = ROOT
@@ -86,6 +87,7 @@ def test_worker_guard_allows_real_onebot_self_test(onebot_process, path_form):
     result = subprocess.run(
         command, cwd=cwd, env=None if path_form == "absolute" else env,
         capture_output=True, text=True, encoding="utf-8", timeout=30, check=False,
+        **({"executable": sys.executable} if path_form == "same-executable" else {}),
     )
     assert result.returncode == 0, result.stdout + result.stderr
     summary = json.loads(result.stdout.splitlines()[-1])
@@ -122,7 +124,10 @@ def test_worker_guard_rejects_other_processes(onebot_process, control, tmp_path)
         command[0] = str(Path(sys.executable).parent / "other-python.exe")
         options["executable"] = sys.executable
     elif control == "executable-override":
-        options["executable"] = sys._base_executable
+        replacement = shutil.which("git")
+        assert replacement and Path(replacement).is_file()
+        assert Path(os.path.abspath(replacement)) != Path(os.path.abspath(sys.executable))
+        options["executable"] = replacement
     elif control == "extra-argument":
         command.append("--token=synthetic-only")
     elif control == "missing-argument":
