@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import compileall
+import functools
 import importlib.metadata
 import json
 import os
@@ -70,6 +71,49 @@ def child_policy(executable, args, cwd, env):
     return False
 
 
+def onebot_child_policy(executable, args, cwd, env, *, data_root, python_env):
+    if child_policy(executable, args, cwd, env):
+        return True
+    if not isinstance(args, (list, tuple)) or len(args) != 8:
+        return False
+    if tuple(args[1:4]) != ("-B", "-X", "utf8") or tuple(args[5:7]) != ("--self-test", "--out"):
+        return False
+    working_directory = Path(cwd or Path.cwd()).resolve()
+    current_python = Path(os.path.abspath(sys.executable))
+    child_env = os.environ if env is None else env
+    return (
+        working_directory == ROOT
+        and Path(os.path.abspath(executable)) == current_python
+        and Path(os.path.abspath(args[0])) == current_python
+        and (working_directory / args[4]).resolve() == ROOT / "scripts/mock_onebot11_ws.py"
+        and data_root / "pytest-temp" in (working_directory / args[7]).resolve().parents
+        and {key: value for key, value in child_env.items() if key != "PYTEST_CURRENT_TEST"}
+        == {key: value for key, value in python_env.items() if key != "PYTEST_CURRENT_TEST"}
+    )
+
+
+def prepare_onebot_environment(data_root):
+    bootstrap = data_root / "onebot-bootstrap"
+    bootstrap.mkdir()
+    (bootstrap / "sitecustomize.py").write_text(
+        f"""import os
+import sys
+try:
+    import json
+    from pathlib import Path
+    sys.path.insert(0, {str(SCRIPT.parent)!r})
+    from launch_mock_web import NetworkGuard
+    guard = NetworkGuard(data_root=Path({str(data_root)!r}))
+    guard.install()
+    print(json.dumps({{"onebot_network_controls": guard.negative_controls()}}), file=sys.stderr, flush=True)
+except BaseException:
+    os._exit(120)
+""",
+        encoding="utf-8",
+    )
+    return {**os.environ, "PYTHONPATH": str(bootstrap)}
+
+
 def register_package_alias():
     # No package __init__ execution and no filesystem junction required here.
     package = ModuleType("astrbot_plugin_telegram_forwarder")
@@ -80,7 +124,14 @@ def register_package_alias():
 
 def worker(mode: str, data_root: Path):
     tempfile.tempdir = str(data_root)
-    guard = NetworkGuard(process_policy=child_policy, data_root=data_root)
+    policy = child_policy
+    if mode == "pytest":
+        python_env = prepare_onebot_environment(data_root)
+        os.environ.update(python_env)
+        policy = functools.partial(
+            onebot_child_policy, data_root=data_root, python_env=python_env,
+        )
+    guard = NetworkGuard(process_policy=policy, data_root=data_root)
     guard.install()
     print(json.dumps({"network_controls": guard.negative_controls()}), flush=True)
     if mode == "compile":
