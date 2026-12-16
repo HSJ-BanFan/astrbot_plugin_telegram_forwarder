@@ -144,9 +144,19 @@ class QQSender:
         self.platform_id = None  # 动态捕获的平台 ID
         self.bot = None  # 动态捕获的 bot 实例
         self.node_name = None  # 合并转发消息时显示的 bot 昵称
+        self._bot_identity_cache_key: tuple[object, int | None] | None = None
+        self._bot_identity_cache: tuple[int, str] | None = None
+        self._bot_login_info_cache: tuple[int, object] | None = None
         self._target_circuit: dict[str, dict[str, float | int]] = {}
         self._debug_override: dict[str, bool] = {}
         self._log_policy = QQLogPolicy(self._debug_enabled)
+
+    def _invalidate_bot_identity_cache(self, *, clear_node_name: bool = False):
+        self._bot_identity_cache_key = None
+        self._bot_identity_cache = None
+        self._bot_login_info_cache = None
+        if clear_node_name:
+            self.node_name = None
 
     async def _ensure_node_name(self, bot, cache_fallback: bool = False):
         """获取 bot 昵称"""
@@ -156,6 +166,8 @@ class QQSender:
         try:
             # 优先从登录信息获取
             info = await bot.get_login_info()
+            if info is not None:
+                self._bot_login_info_cache = (id(bot), info)
             if info and (nickname := info.get("nickname")):
                 self.node_name = str(nickname)
                 logger.debug(f"[QQSender] 获取到 bot 昵称: {self.node_name}")
@@ -517,19 +529,24 @@ class QQSender:
 
         platform, pid, pname_raw = selected
         previous_platform_id = self.platform_id
+        previous_bot = self.bot
         self.platform_id = pid
         if pid != previous_platform_id:
             # 换了平台就是换了身份。node_name 属于上一个 bot，留着会把旧号
             # 的昵称盖在合并转发的节点上。
-            self.node_name = None
+            self._invalidate_bot_identity_cache(clear_node_name=True)
         logger.debug(
             f"[QQSender] 捕获到 QQ 平台: platform_id={pid}, platform_name={pname_raw or 'unknown'}"
         )
 
         try:
-            self.bot = get_platform_bot(platform)
+            selected_bot = get_platform_bot(platform)
         except Exception as e:
             logger.debug(f"[QQSender] Bootstrap bot from platform failed: {e}")
+        else:
+            if selected_bot is not previous_bot:
+                self._invalidate_bot_identity_cache(clear_node_name=True)
+            self.bot = selected_bot
 
         if self.bot:
             await self._ensure_node_name(self.bot, cache_fallback=False)
@@ -600,17 +617,40 @@ class QQSender:
         if bot and not self.bot:
             self.bot = bot
 
+        identity_key = (
+            self.platform_id,
+            id(bot) if bot is not None else None,
+        )
+        cached_key = getattr(self, "_bot_identity_cache_key", None)
+        cached_identity = getattr(self, "_bot_identity_cache", None)
+        if cached_key is not None and cached_key != identity_key:
+            self._invalidate_bot_identity_cache(clear_node_name=True)
+            cached_identity = None
+        if cached_identity is not None and cached_identity[0] > 0:
+            return cached_identity
+
         self_id = 0
         node_name = (
             await self._ensure_node_name(bot, cache_fallback=True) if bot else "AstrBot"
         ) or "AstrBot"
         if bot:
             try:
-                info = await bot.get_login_info()
-                self_id = info.get("user_id", 0)
+                login_info = getattr(self, "_bot_login_info_cache", None)
+                if login_info is not None and login_info[0] == id(bot):
+                    info = login_info[1]
+                else:
+                    info = await bot.get_login_info()
+                    self._bot_login_info_cache = (id(bot), info)
+                self_id = info.get("user_id", 0) if info else 0
             except Exception as e:
                 logger.error(f"[QQSender] 获取 bot 详细信息失败: {e}")
-        return self_id, node_name
+        identity = (self_id, node_name)
+        if self_id > 0:
+            self._bot_identity_cache_key = identity_key
+            self._bot_identity_cache = identity
+        else:
+            self._invalidate_bot_identity_cache()
+        return identity
 
     def _build_send_summary(
         self,

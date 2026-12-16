@@ -245,6 +245,56 @@ async def test_telegram_sender_preserves_non_numeric_negative_target_name():
     client.forward_messages.assert_awaited_once_with(entity, [SimpleNamespace(id=1)])
 
 
+@pytest.mark.asyncio
+async def test_telegram_sender_propagates_forward_error():
+    from astrbot_plugin_telegram_forwarder.core.senders.telegram import TelegramSender
+
+    entity = object()
+    client = SimpleNamespace(
+        get_entity=AsyncMock(return_value=entity),
+        forward_messages=AsyncMock(side_effect=RuntimeError("telegram down")),
+    )
+    sender = TelegramSender(
+        client,
+        {"target_channel": "target"},
+        recall_registry=RecallRegistry(max_pending=1),
+    )
+
+    with pytest.raises(RuntimeError, match="telegram down"):
+        await sender.send([[SimpleNamespace(id=1)]], "source")
+
+    client.get_entity.assert_awaited_once_with("target")
+
+
+@pytest.mark.asyncio
+async def test_telegram_sender_caches_entity_and_invalidates_on_forward_error():
+    from astrbot_plugin_telegram_forwarder.core.senders.telegram import TelegramSender
+
+    entity = object()
+    client = SimpleNamespace(
+        get_entity=AsyncMock(return_value=entity),
+        forward_messages=AsyncMock(return_value=[]),
+    )
+    sender = TelegramSender(
+        client,
+        {"target_channel": "target"},
+        recall_registry=RecallRegistry(max_pending=1),
+    )
+
+    await sender.send([[SimpleNamespace(id=1)]], "source")
+    await sender.send([[SimpleNamespace(id=2)]], "source")
+    assert client.get_entity.await_count == 1
+
+    client.forward_messages.side_effect = RuntimeError("boom")
+    with pytest.raises(RuntimeError, match="boom"):
+        await sender.send([[SimpleNamespace(id=3)]], "source")
+
+    client.forward_messages.side_effect = None
+    client.forward_messages.return_value = []
+    await sender.send([[SimpleNamespace(id=4)]], "source")
+    assert client.get_entity.await_count == 2
+
+
 @pytest.mark.parametrize(
     ("origin", "expected_call"),
     [

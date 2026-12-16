@@ -279,3 +279,120 @@ async def test_contains_qr_code_fails_open_on_scan_error(tmp_path):
         await downloader.contains_qr_code(SimpleNamespace(id=5404, photo=object()))
         is False
     )
+
+
+@pytest.mark.asyncio
+async def test_contains_qr_code_decodes_supplied_image_without_downloading(tmp_path):
+    import zxingcpp
+    from PIL import Image
+
+    module = load_downloader_module()
+    barcode = zxingcpp.create_barcode(
+        "https://example.com", zxingcpp.BarcodeFormat.QRCode
+    )
+    try:
+        qr_image = barcode.to_image(scale=4)
+    except TypeError:
+        qr_image = barcode.to_image(size_hint=200)
+    image_bytes = _image_bytes(Image.fromarray(qr_image))
+    client = MagicMock()
+    client.download_media = AsyncMock()
+    downloader = module.MediaDownloader(client, tmp_path)
+    msg = SimpleNamespace(id=5405, photo=object())
+
+    assert await downloader.contains_qr_code(msg, image_bytes=image_bytes) is True
+    client.download_media.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("payload", "file_ext", "expected_ext"),
+    [
+        (b"\x89PNG\r\n\x1a\npayload", ".jpg", ".png"),
+        (b"GIF89apayload", ".png", ".gif"),
+        (b"RIFF\x00\x00\x00\x00WEBPpayload", ".png", ".webp"),
+        (b"\xff\xd8\xff\xe0payload", ".png", ".jpg"),
+        (b"other-bytes", ".webp", ".webp"),
+        (b"other-bytes", "", ".jpg"),
+    ],
+)
+async def test_download_media_materializes_prefetched_image_by_magic_or_ext(
+    tmp_path, payload, file_ext, expected_ext
+):
+    module = load_downloader_module()
+    client = MagicMock()
+    client.download_media = AsyncMock(
+        side_effect=AssertionError("cached image must not hit Telegram again")
+    )
+    downloader = module.MediaDownloader(client, tmp_path, retry_delay_sec=0)
+    msg = SimpleNamespace(
+        id=77,
+        media=object(),
+        sticker=False,
+        photo=object(),
+        video=None,
+        audio=None,
+        voice=None,
+        document=None,
+        file=SimpleNamespace(ext=file_ext, size=0, mime_type="image/png"),
+    )
+    downloader.register_prefetched_image(msg, payload)
+
+    files = await downloader.download_media(msg)
+
+    assert len(files) == 1
+    path = Path(files[0])
+    assert path.suffix == expected_ext
+    assert path.read_bytes() == payload
+    assert path.parent == downloader.download_cache_dir
+    client.download_media.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_prefetched_image_cache_uses_unique_paths_and_clears(tmp_path):
+    module = load_downloader_module()
+    client = MagicMock()
+    client.is_connected.return_value = True
+    client.download_media = AsyncMock(return_value=None)
+    downloader = module.MediaDownloader(
+        client, tmp_path, retry_delay_sec=0
+    )
+    msg = SimpleNamespace(
+        id=78,
+        media=object(),
+        sticker=False,
+        photo=object(),
+        video=None,
+        audio=None,
+        voice=None,
+        document=None,
+        file=SimpleNamespace(ext=".jpg", size=0, mime_type="image/jpeg"),
+    )
+
+    downloader.register_prefetched_image(msg, b"one")
+    first_files = await downloader.download_media(msg)
+    downloader.register_prefetched_image(msg, b"two")
+    second_files = await downloader.download_media(msg)
+
+    assert len(first_files) == 1
+    assert len(second_files) == 1
+    assert first_files != second_files
+    assert Path(first_files[0]).read_bytes() == b"one"
+    assert Path(second_files[0]).read_bytes() == b"two"
+
+    sentinel = SimpleNamespace(
+        id=79,
+        media=object(),
+        sticker=False,
+        photo=object(),
+        video=None,
+        audio=None,
+        voice=None,
+        document=None,
+        file=SimpleNamespace(ext=".jpg", size=0, mime_type="image/jpeg"),
+    )
+    downloader.register_prefetched_image(sentinel, b"sentinel")
+    downloader.clear_prefetched_images()
+
+    assert await downloader.download_media(sentinel) == []
+    assert client.download_media.await_count == 3

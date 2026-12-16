@@ -3617,3 +3617,114 @@ class TestProcessedBatchType:
             "contains_audio": False,
             "is_native_album": False,
         }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(("raise", TimeoutError("slow")), id="timeout-error"),
+        pytest.param(
+            ("raise", RuntimeError("retcode=1200 rich media transfer failed")),
+            id="retcode-1200-error",
+        ),
+        pytest.param(
+            ("raise", FakeActionFailed(SENDMSG_RESULT_ZERO_RESULT)),
+            id="confirmation-timeout-error",
+        ),
+        pytest.param(
+            ("raise", FakeActionFailed(RESID_FORWARD_FAIL_RESULT)),
+            id="resid-forward-empty-error",
+        ),
+        pytest.param(
+            ("return", SENDMSG_RESULT_ZERO_RESULT),
+            id="confirmation-timeout-response",
+        ),
+        pytest.param(
+            ("return", RESID_FORWARD_FAIL_RESULT),
+            id="resid-forward-empty-response",
+        ),
+        pytest.param(
+            (
+                "return",
+                {
+                    "status": "failed",
+                    "retcode": 1200,
+                    "message": "rich media transfer failed",
+                },
+            ),
+            id="retcode-1200-response",
+        ),
+    ],
+)
+async def test_qq_sender_does_not_fallback_for_known_onebot_failures(
+    qq_module, failure
+):
+    mode, payload = failure
+    context = SimpleNamespace(send_message=AsyncMock())
+    sender = qq_module.QQSender(
+        context=context, config={}, downloader=SimpleNamespace()
+    )
+
+    class FailingBot:
+        async def call_action(self, _action, **_kwargs):
+            if mode == "raise":
+                raise payload
+            return payload
+
+    sender.bot = FailingBot()
+    chain = qq_module.MessageChain([qq_module.Plain("hello")])
+
+    with pytest.raises(Exception):
+        await sender._send_with_timeout(
+            "aiocqhttp:GroupMessage:123",
+            chain,
+            send_kind="plain",
+            source_channel="source",
+        )
+
+    context.send_message.assert_not_awaited()
+
+
+class TestBotIdentityCache:
+    @pytest.mark.asyncio
+    async def test_resolve_bot_send_identity_caches_and_invalidates(self, qq_module):
+        sender = qq_module.QQSender(
+            context=MagicMock(), config={}, downloader=MagicMock()
+        )
+        sender.platform_id = "qq-a"
+        bot1 = SimpleNamespace(
+            get_login_info=AsyncMock(
+                return_value={"user_id": 101, "nickname": "A"}
+            )
+        )
+        sender.bot = bot1
+
+        assert await sender._resolve_bot_send_identity() == (101, "A")
+        first_calls = bot1.get_login_info.await_count
+        assert first_calls == 1
+        assert await sender._resolve_bot_send_identity() == (101, "A")
+        assert bot1.get_login_info.await_count == first_calls
+
+        bot2 = SimpleNamespace(
+            get_login_info=AsyncMock(
+                return_value={"user_id": 202, "nickname": "B"}
+            )
+        )
+        sender.bot = bot2
+        assert await sender._resolve_bot_send_identity() == (202, "B")
+        assert sender.node_name == "B"
+        second_calls = bot2.get_login_info.await_count
+        assert second_calls == 1
+        assert await sender._resolve_bot_send_identity() == (202, "B")
+        assert bot2.get_login_info.await_count == second_calls
+
+        bot2.get_login_info.return_value = {
+            "user_id": 303,
+            "nickname": "B2",
+        }
+        sender.platform_id = "qq-b"
+        assert await sender._resolve_bot_send_identity() == (303, "B2")
+        assert sender.node_name == "B2"
+        assert bot2.get_login_info.await_count == second_calls + 1
+        assert bot1.get_login_info.await_count == first_calls

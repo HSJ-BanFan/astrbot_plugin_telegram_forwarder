@@ -140,13 +140,16 @@ class MessageMerger:
     ) -> int | None:
         """只等待未被完整合并组占用的消息，且不从中间拆开已有分组。"""
         rules = self.merge_rules.get(channel_name, [])
-        if not any(
-            callable(getattr(rule, "find_defer_from_index", None)) for rule in rules
-        ):
+        defer_finders = []
+        for rule in rules:
+            finder = getattr(rule, "find_defer_from_index", None)
+            if callable(finder):
+                defer_finders.append(finder)
+        if not defer_finders:
             return None
 
         used_indices: set[int] = set()
-        complete_groups: list[list[int]] = []
+        complete_group_bounds: list[tuple[int, int]] = []
         for start_index, (message_channel, _) in enumerate(messages):
             if message_channel != channel_name or start_index in used_indices:
                 continue
@@ -154,26 +157,29 @@ class MessageMerger:
                 start_index, messages, channel_name, used_indices
             )
             if matched_rule is not None:
-                used_indices.update(group["indices"])
-                complete_groups.append(group["indices"])
+                group_indices = group["indices"]
+                if group_indices:
+                    used_indices.update(group_indices)
+                    complete_group_bounds.append(
+                        (min(group_indices), max(group_indices))
+                    )
                 continue
 
-            available_tail = [
-                message
-                for index, message in enumerate(messages[start_index:], start_index)
-                if index not in used_indices
-            ]
-            for rule in rules:
-                finder = getattr(rule, "find_defer_from_index", None)
-                if (
-                    callable(finder)
-                    and finder([messages[start_index]], channel_name) == 0
-                    and finder(available_tail, channel_name) == 0
-                ):
+            available_tail: list[tuple[str, Message]] | None = None
+            for finder in defer_finders:
+                if finder([messages[start_index]], channel_name) != 0:
+                    continue
+                if available_tail is None:
+                    available_tail = [
+                        messages[index]
+                        for index in range(start_index, len(messages))
+                        if index not in used_indices
+                    ]
+                if finder(available_tail, channel_name) == 0:
                     defer_index = start_index
-                    for indices in reversed(complete_groups):
-                        if max(indices) >= defer_index:
-                            defer_index = min(defer_index, min(indices))
+                    for group_start, group_end in reversed(complete_group_bounds):
+                        if group_end >= defer_index:
+                            defer_index = min(defer_index, group_start)
                     return defer_index
             used_indices.add(start_index)
         return None

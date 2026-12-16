@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from pathlib import Path
@@ -18,6 +19,11 @@ from ..recall import (
     extract_message_ids,
     is_transient_recall_error,
     schedule_recall_receipts,
+)
+from .qq_targets import (
+    classify_send_error,
+    is_resid_forward_empty_message,
+    is_sendmsg_confirmation_timeout,
 )
 from .qq_types import SendKind
 
@@ -133,6 +139,10 @@ def ensure_action_succeeded(
     if not action_failed(result):
         return
     error = RuntimeError(f"{action} failed: {result!r}")
+    try:
+        setattr(error, "result", result)
+    except AttributeError:
+        pass
     if not for_recall:
         raise error
     if _is_transient_onebot_response(result):
@@ -292,7 +302,19 @@ class QQOneBotAdapter:
                 target_session,
                 exc,
             )
-            if action_succeeded:
+            if (
+                action_succeeded
+                or isinstance(exc, (TimeoutError, asyncio.TimeoutError))
+                or is_sendmsg_confirmation_timeout(exc)
+                or is_resid_forward_empty_message(exc)
+                or classify_send_error(exc)
+                in {
+                    "sendmsg_confirmation_timeout",
+                    "resid_forward_empty",
+                    "timeout",
+                    "retcode_1200",
+                }
+            ):
                 raise
             return None
         return message_ids if action_succeeded else None

@@ -1,6 +1,14 @@
 import re
 
 
+_CLEANUP_PATTERNS = (
+    re.compile(r"[\*＊\-]?\s*此原图经过处理.*", re.IGNORECASE),
+    re.compile(r"投稿 by .*", re.IGNORECASE),
+)
+_MARKDOWN_LINK_PATTERN = re.compile(r"\[(.*?)\]\((.*?)\)")
+_MARKDOWN_LINK_TEXT_PATTERN = re.compile(r"\[(.*?)\]\(.*?\)")
+
+
 def normalize_telegram_channel_name(raw: str) -> str:
     """标准化频道用户名、t.me 链接或数字 ID。
 
@@ -74,12 +82,8 @@ def clean_telegram_text(text: str, strip_links: bool = False) -> str:
     text = "\n".join(cleaned_lines)
 
     # 2. 正则内容清洗
-    patterns = [
-        r"[\*＊\-]?\s*此原图经过处理.*",
-        r"投稿 by .*",
-    ]
-    for pattern in patterns:
-        text = re.sub(pattern, "", text, flags=re.IGNORECASE)
+    for pattern in _CLEANUP_PATTERNS:
+        text = pattern.sub("", text)
 
     # 3. 去除粗体/斜体标记（可选保留，根据需求）
     text = text.replace("**", "").replace("__", "")
@@ -87,9 +91,9 @@ def clean_telegram_text(text: str, strip_links: bool = False) -> str:
     # 4. 处理 Markdown 链接  ← 这里是重点修改
     if strip_links:
         # 只保留 [文本] 部分，丢弃 (链接)
-        text = re.sub(r"\[(.*?)\]\(.*?\)", r"\1", text)
+        text = _MARKDOWN_LINK_TEXT_PATTERN.sub(r"\1", text)
     else:
         # 原有行为：显示 文本: 链接
-        text = re.sub(r"\[(.*?)\]\((.*?)\)", r"\1: \2", text)
+        text = _MARKDOWN_LINK_PATTERN.sub(r"\1: \2", text)
 
     return text.strip()

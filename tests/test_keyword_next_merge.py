@@ -107,3 +107,51 @@ def test_keyword_next_defer_clears_after_enough_same_channel_messages():
         )
         is None
     )
+
+
+def test_keyword_next_precompiles_keywords_and_regex(monkeypatch):
+    mod = load_keyword_next_module()
+    rule = mod.KeywordNextNMerge(
+        {
+            "trigger_keywords": ["START"],
+            "trigger_regex": r"^ALERT.*$",
+            "next_count": 1,
+            "time_window_seconds": 60,
+        }
+    )
+    assert rule.trigger_keywords == ["start"]
+    assert rule._compiled_trigger_regex is not None
+
+    def fail_compile(*_args, **_kwargs):
+        raise AssertionError("regex must not be recompiled while matching")
+
+    monkeypatch.setattr(mod.re, "compile", fail_compile)
+    base_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    assert rule._is_trigger_message(FakeMessage(1, "start", base_time))
+    assert rule._is_trigger_message(
+        FakeMessage(2, "alert\nsecond line", base_time)
+    )
+    assert not rule._is_trigger_message(FakeMessage(3, "restart", base_time))
+
+
+def test_keyword_next_invalid_trigger_regex_logs_once_at_init():
+    mod = load_keyword_next_module()
+    mod.logger.error.reset_mock()
+
+    rule = mod.KeywordNextNMerge({"trigger_regex": "((("})
+
+    assert rule._trigger_regex_invalid is True
+    assert rule._compiled_trigger_regex is None
+    mod.logger.error.assert_called_once()
+    assert "非法触发正则" in mod.logger.error.call_args.args[0]
+    base_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    assert (
+        rule.find_defer_from_index(
+            [("channel-a", FakeMessage(1, "payload", base_time))],
+            "channel-a",
+            now=base_time + timedelta(seconds=1),
+        )
+        is None
+    )
+    mod.logger.error.assert_called_once()

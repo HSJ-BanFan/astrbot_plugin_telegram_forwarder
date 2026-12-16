@@ -26,13 +26,26 @@ class MessageFilter:
         if not any([filter_keywords, filter_regex]):
             return messages
 
+        lowered_keywords = [
+            str(keyword).lower() for keyword in (filter_keywords or [])
+        ]
+        compiled_regex = None
+        if filter_regex:
+            try:
+                compiled_regex = re.compile(filter_regex)
+            except re.error as e:
+                logger.error(f"Invalid regex pattern: {e}")
+
+        if not lowered_keywords and compiled_regex is None:
+            return messages
+
         filtered_messages = []
         for channel_name, msg in messages:
             msg_text = (msg.text or "").lower()
 
             # 1. 关键词过滤
-            if filter_keywords:
-                if any(keyword.lower() in msg_text for keyword in filter_keywords):
+            if lowered_keywords:
+                if any(keyword in msg_text for keyword in lowered_keywords):
                     if logger_func:
                         logger_func(
                             f"[Filter] Filtered by keyword: {channel_name} - {msg_text[:50]}"
@@ -40,16 +53,12 @@ class MessageFilter:
                     continue
 
             # 2. 正则过滤
-            if filter_regex:
-                try:
-                    if re.search(filter_regex, msg.text or ""):
-                        if logger_func:
-                            logger_func(
-                                f"[Filter] Filtered by regex: {channel_name} - {msg_text[:50]}"
-                            )
-                        continue
-                except re.error as e:
-                    logger.error(f"Invalid regex pattern: {e}")
+            if compiled_regex is not None and compiled_regex.search(msg.text or ""):
+                if logger_func:
+                    logger_func(
+                        f"[Filter] Filtered by regex: {channel_name} - {msg_text[:50]}"
+                    )
+                continue
 
             filtered_messages.append((channel_name, msg))
 
