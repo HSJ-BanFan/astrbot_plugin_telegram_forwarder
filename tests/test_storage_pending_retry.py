@@ -615,3 +615,161 @@ def test_empty_msg_ids_short_circuit_without_creating_channel(monkeypatch):
         assert "ghost" not in storage.persistence["channels"]
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def test_reset_pending_retry_backoff_preserves_partial_delivery_progress():
+    storage_module = load_storage_module()
+    tmp_dir = make_test_dir()
+    data_path = tmp_dir / "data.json"
+    try:
+        storage = storage_module.Storage(data_path)
+        storage.add_batch_to_pending_queue(
+            "demo",
+            [
+                {
+                    "id": 1,
+                    "time": 100.0,
+                    "grouped_id": None,
+                    "is_cold_start": False,
+                    "is_monitored": False,
+                },
+                {
+                    "id": 2,
+                    "time": 200.0,
+                    "grouped_id": None,
+                    "is_cold_start": False,
+                    "is_monitored": False,
+                },
+            ],
+        )
+        storage.mark_pending_retry(
+            "demo",
+            [1],
+            error_type="timeout",
+            target_session="qq:GroupMessage:1",
+            base_delay=60,
+            max_delay=300,
+            attempted_at=1000.0,
+        )
+        storage.mark_pending_tg_forwarded("demo", [1], "@tg_target")
+        storage.mark_pending_qq_targets_completed(
+            "demo", [1], ["aiocqhttp:GroupMessage:111"]
+        )
+        storage.mark_pending_retry(
+            "demo",
+            [2],
+            error_type="sendmsg_confirmation_timeout",
+            target_session="qq:GroupMessage:2",
+            base_delay=60,
+            max_delay=300,
+            attempted_at=1000.0,
+        )
+
+        updated = storage.reset_pending_retry_backoff("demo", [1])
+
+        assert updated == 1
+        items = {item["id"]: item for item in storage.get_all_pending()}
+        assert items[1]["retry_count"] == 0
+        assert items[1]["next_retry_at"] == 0
+        assert items[1]["last_error_type"] == ""
+        assert items[1]["last_error_code"] == ""
+        # Partial delivery progress must survive a retry-backoff reset.
+        assert items[1]["last_tg_target"] == "@tg_target"
+        assert items[1]["completed_qq_targets"] == ["aiocqhttp:GroupMessage:111"]
+        assert items[2]["retry_count"] == 1
+        assert items[2]["last_error_type"] == "sendmsg_confirmation_timeout"
+
+        reloaded = storage_module.Storage(data_path)
+        reloaded_items = {item["id"]: item for item in reloaded.get_all_pending()}
+        assert reloaded_items[1]["completed_qq_targets"] == [
+            "aiocqhttp:GroupMessage:111"
+        ]
+        assert reloaded_items[1]["last_tg_target"] == "@tg_target"
+        assert reloaded_items[1]["retry_count"] == 0
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def test_reset_pending_retry_backoff_all_items_and_empty_ids():
+    storage_module = load_storage_module()
+    tmp_dir = make_test_dir()
+    try:
+        storage = storage_module.Storage(tmp_dir / "data.json")
+        storage.add_batch_to_pending_queue(
+            "demo",
+            [
+                {
+                    "id": 11,
+                    "time": 100.0,
+                    "grouped_id": None,
+                    "is_cold_start": False,
+                    "is_monitored": False,
+                },
+                {
+                    "id": 12,
+                    "time": 200.0,
+                    "grouped_id": None,
+                    "is_cold_start": False,
+                    "is_monitored": False,
+                },
+            ],
+        )
+        storage.mark_pending_retry(
+            "demo",
+            [11, 12],
+            error_type="timeout",
+            target_session="qq:GroupMessage:1",
+            base_delay=60,
+            max_delay=300,
+            attempted_at=1000.0,
+        )
+        storage.mark_pending_qq_targets_completed(
+            "demo", [11], ["aiocqhttp:GroupMessage:111"]
+        )
+
+        assert storage.reset_pending_retry_backoff("demo", []) == 0
+        assert storage.reset_pending_retry_backoff("missing", None) == 0
+        assert storage.reset_pending_retry_backoff("demo", None) == 2
+        items = {item["id"]: item for item in storage.get_all_pending()}
+        assert all(item["retry_count"] == 0 for item in items.values())
+        assert all(item["next_retry_at"] == 0 for item in items.values())
+        assert items[11]["completed_qq_targets"] == ["aiocqhttp:GroupMessage:111"]
+        assert storage.reset_pending_retry_backoff("demo", None) == 0
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def test_remove_pending_item_removes_only_targeted_item():
+    storage_module = load_storage_module()
+    tmp_dir = make_test_dir()
+    try:
+        storage = storage_module.Storage(tmp_dir / "data.json")
+        storage.add_batch_to_pending_queue(
+            "demo",
+            [
+                {
+                    "id": 21,
+                    "time": 100.0,
+                    "grouped_id": None,
+                    "is_cold_start": False,
+                    "is_monitored": False,
+                },
+                {
+                    "id": 22,
+                    "time": 200.0,
+                    "grouped_id": None,
+                    "is_cold_start": False,
+                    "is_monitored": False,
+                },
+            ],
+        )
+
+        assert storage.remove_pending_item("demo", 999) is False
+        assert storage.remove_pending_item("missing", 21) is False
+        assert storage.remove_pending_item("demo", 21) is True
+        assert storage.remove_pending_item("demo", 21) is False
+
+        remaining = [item["id"] for item in storage.get_all_pending()]
+        assert remaining == [22]
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)

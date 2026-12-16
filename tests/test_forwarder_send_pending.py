@@ -4226,3 +4226,351 @@ async def test_send_sorted_marks_telegram_failure_as_failed():
     assert summary.attempted_batch_indexes == (0,)
     assert forwarder.stats["forward_failed"] == 1
     forwarder.tg_sender.send.assert_awaited_once()
+
+
+def _make_dry_run_message(msg_id, text="", **overrides):
+    base = {
+        "id": msg_id,
+        "text": text,
+        "date": 1700000000 + msg_id,
+        "photo": None,
+        "video": None,
+        "voice": None,
+        "audio": None,
+        "document": None,
+        "media": None,
+        "reply_markup": None,
+        "grouped_id": None,
+        "entities": [],
+    }
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+@pytest.mark.asyncio
+async def test_dry_run_channel_is_read_only_and_propagates_album_filters():
+    forwarder_module = load_forwarder_module()
+    forwarder = forwarder_module.Forwarder.__new__(forwarder_module.Forwarder)
+    forwarder.config = {
+        "forward_config": {
+            "forward_types": ["文字", "图片", "视频", "音频", "文件"],
+            "max_file_size": 10,
+            "filter_keywords": ["广告"],
+            "filter_regex": "",
+            "monitor_keywords": ["紧急"],
+            "monitor_regex": "",
+            "filter_spoiler_messages": True,
+            "ai_filter_enabled": True,
+            "qr_filter_enabled": False,
+            "qq_album_merge": True,
+        },
+        "target_qq_session": ["demo:GroupMessage:1"],
+        "target_channel": "@tgdest",
+        "source_channels": [{"channel_username": "demo"}],
+    }
+    forwarder._ensure_client_ready = AsyncMock(return_value=True)
+    forwarder.client = SimpleNamespace(
+        get_messages=AsyncMock(),
+        download_media=AsyncMock(),
+    )
+    forwarder.storage = SimpleNamespace(
+        get_all_pending=MagicMock(return_value=[]),
+        save=MagicMock(),
+        reset_pending_retry_backoff=MagicMock(),
+    )
+    spoiler_entity = type("MessageEntitySpoiler", (), {})()
+    oversized_document = SimpleNamespace(size=20 * 1024 * 1024)
+    messages = [
+        _make_dry_run_message(1, "hello 广告"),
+        _make_dry_run_message(2, "normal sibling", grouped_id=99),
+        _make_dry_run_message(
+            3, "spoiler sibling", grouped_id=99, entities=[spoiler_entity]
+        ),
+        _make_dry_run_message(
+            4,
+            "big file",
+            document=object(),
+            media=SimpleNamespace(document=oversized_document),
+        ),
+        _make_dry_run_message(5, "紧急通知", grouped_id=42),
+    ]
+    # Return newest-first like Telegram; dry-run must sort chronologically by id.
+    forwarder.client.get_messages.return_value = list(reversed(messages))
+
+    def merge_messages(pairs):
+        merged = []
+        for channel, msg in pairs:
+            if msg.id in (2, 3):
+                msg._merge_group_id = "rule-group"
+            merged.append((channel, msg))
+        return merged
+
+    forwarder.message_merger = SimpleNamespace(merge_messages=merge_messages)
+
+    result = await forwarder.dry_run_channel("@demo", limit=50)
+
+    forwarder.client.get_messages.assert_awaited_once_with("demo", limit=20)
+    forwarder.client.download_media.assert_not_awaited()
+    forwarder.storage.save.assert_not_called()
+    forwarder.storage.reset_pending_retry_backoff.assert_not_called()
+    assert result["channel"] == "demo"
+    assert result["effective_targets"] == {
+        "qq": ["demo:GroupMessage:1"],
+        "telegram": "@tgdest",
+    }
+    assert result["album_merge"] is True
+    assert "AI 内容过滤" in result["visual_filters_note"]
+    assert result["summary"] == {
+        "total": 5,
+        "would_forward": 1,
+        "would_filter": 4,
+        "monitored_hits": 1,
+    }
+    assert [item["id"] for item in result["items"]] == [1, 2, 3, 4, 5]
+    by_id = {item["id"]: item for item in result["items"]}
+    assert by_id[1]["decision"] == "filtered"
+    assert "命中文本过滤规则" in by_id[1]["reason"]
+    assert by_id[2]["merge_group_id"] == "rule-group"
+    # Sibling of a spoiler-filtered album item is filtered with the album reason.
+    assert by_id[2]["decision"] == "filtered"
+    assert by_id[2]["reason"] == "同相册消息命中过滤"
+    assert by_id[3]["decision"] == "filtered"
+    assert by_id[3]["reason"] == "遮罩/剧透消息"
+    assert by_id[4]["decision"] == "filtered"
+    assert "文件大小" in by_id[4]["reason"]
+    assert by_id[5]["decision"] == "forward"
+    assert by_id[5]["monitored"] is True
+    assert by_id[5]["text_preview"] == "紧急通知"
+    assert by_id[5]["merge_group_id"] is None
+    assert by_id[5]["type"] == "文字"
+
+
+@pytest.mark.asyncio
+async def test_dry_run_channel_requires_ready_client():
+    forwarder_module = load_forwarder_module()
+    forwarder = forwarder_module.Forwarder.__new__(forwarder_module.Forwarder)
+    forwarder.config = {"forward_config": {}, "source_channels": []}
+    forwarder._ensure_client_ready = AsyncMock(return_value=False)
+
+    with pytest.raises(RuntimeError, match="Telegram 客户端未连接或未授权"):
+        await forwarder.dry_run_channel("demo")
+
+
+def test_retry_pending_items_fallback_preserves_delivery_progress():
+    forwarder_module = load_forwarder_module()
+    forwarder = forwarder_module.Forwarder.__new__(forwarder_module.Forwarder)
+    storage = SimpleNamespace(
+        persistence={
+            "channels": {
+                "demo": {
+                    "pending_queue": [
+                        {
+                            "id": 1,
+                            "retry_count": 3,
+                            "next_retry_at": 2000.0,
+                            "last_error_type": "timeout",
+                            "last_error_code": "E1",
+                            "last_tg_target": "@tgdest",
+                            "completed_qq_targets": ["aiocqhttp:GroupMessage:1"],
+                        },
+                        {
+                            "id": 2,
+                            "retry_count": 1,
+                            "next_retry_at": 2000.0,
+                            "last_error_type": "refetch_miss",
+                            "last_error_code": "",
+                            "completed_qq_targets": [],
+                        },
+                    ]
+                },
+                "other": {
+                    "pending_queue": [
+                        {
+                            "id": 3,
+                            "retry_count": 2,
+                            "next_retry_at": 2000.0,
+                            "last_error_type": "timeout",
+                        }
+                    ]
+                },
+            }
+        },
+        save=MagicMock(),
+    )
+    forwarder.storage = storage
+
+    updated = forwarder.retry_pending_items("demo", 1)
+
+    assert updated == 1
+    item1 = storage.persistence["channels"]["demo"]["pending_queue"][0]
+    item2 = storage.persistence["channels"]["demo"]["pending_queue"][1]
+    item3 = storage.persistence["channels"]["other"]["pending_queue"][0]
+    assert item1["retry_count"] == 0
+    assert item1["next_retry_at"] == 0
+    assert item1["last_error_type"] == ""
+    assert item1["last_error_code"] == ""
+    assert item1["last_tg_target"] == "@tgdest"
+    assert item1["completed_qq_targets"] == ["aiocqhttp:GroupMessage:1"]
+    assert item2["retry_count"] == 1
+    assert item3["retry_count"] == 2
+    storage.save.assert_called_once()
+
+    storage.save.reset_mock()
+    assert forwarder.retry_pending_items("all", None) == 2
+    storage.save.assert_called_once()
+    assert item2["retry_count"] == 0
+    assert item3["retry_count"] == 0
+
+    storage.save.reset_mock()
+    assert forwarder.retry_pending_items("demo", "bad") == 0
+    storage.save.assert_not_called()
+
+
+def test_retry_pending_items_uses_storage_batch_when_available():
+    forwarder_module = load_forwarder_module()
+    forwarder = forwarder_module.Forwarder.__new__(forwarder_module.Forwarder)
+    events = []
+
+    @contextmanager
+    def batch_save():
+        events.append("enter")
+        try:
+            yield
+        finally:
+            events.append("exit")
+
+    def reset_pending_retry_backoff(channel, msg_ids):
+        events.append((channel, msg_ids))
+        return 1
+
+    storage = SimpleNamespace(
+        persistence={"channels": {"demo": {}, "other": {}}},
+        batch_save=batch_save,
+        reset_pending_retry_backoff=reset_pending_retry_backoff,
+    )
+    forwarder.storage = storage
+
+    assert forwarder.retry_pending_items("all", 9) == 2
+    assert events == [
+        "enter",
+        ("demo", [9]),
+        ("other", [9]),
+        "exit",
+    ]
+
+
+def test_remove_pending_item_fallback_and_missing_item():
+    forwarder_module = load_forwarder_module()
+    forwarder = forwarder_module.Forwarder.__new__(forwarder_module.Forwarder)
+    removed_calls = []
+
+    def remove_ids(channel_name, msg_ids):
+        removed_calls.append((channel_name, list(msg_ids)))
+
+    storage = SimpleNamespace(
+        persistence={
+            "channels": {
+                "demo": {"pending_queue": [{"id": 1}, {"id": 2}]},
+            }
+        },
+        remove_ids_from_pending=remove_ids,
+        save=MagicMock(),
+    )
+    forwarder.storage = storage
+
+    assert forwarder.remove_pending_item("@demo", 2) is True
+    assert removed_calls == [("demo", [2])]
+    assert forwarder.remove_pending_item("demo", 999) is False
+    assert forwarder.remove_pending_item("", 1) is False
+    assert forwarder.remove_pending_item("demo", "bad") is False
+    assert removed_calls == [("demo", [2])]
+
+
+def test_get_queue_items_snapshot_sorts_retrying_first_and_limits():
+    forwarder_module = load_forwarder_module()
+    forwarder = forwarder_module.Forwarder.__new__(forwarder_module.Forwarder)
+    pending = [
+        {
+            "channel": "demo",
+            "id": 1,
+            "time": 100.0,
+            "grouped_id": None,
+            "is_monitored": False,
+            "retry_count": 0,
+            "next_retry_at": 0,
+            "last_error_type": "",
+            "last_target_session": "",
+            "completed_qq_targets": [],
+        },
+        {
+            "channel": "demo",
+            "id": 2,
+            "time": 200.0,
+            "grouped_id": 7,
+            "is_monitored": True,
+            "retry_count": 2,
+            "next_retry_at": 1150.0,
+            "last_error_type": "timeout",
+            "last_target_session": "aiocqhttp:GroupMessage:1",
+            "completed_qq_targets": ["aiocqhttp:GroupMessage:2"],
+        },
+        {
+            "channel": "other",
+            "id": 3,
+            "time": 300.0,
+            "grouped_id": None,
+            "is_monitored": False,
+            "retry_count": 0,
+            "next_retry_at": 0,
+            "last_error_type": "",
+            "last_target_session": "",
+            "completed_qq_targets": [],
+        },
+        {
+            "channel": "other",
+            "id": 4,
+            "time": 400.0,
+            "grouped_id": None,
+            "is_monitored": False,
+            "retry_count": 0,
+            "next_retry_at": 0,
+            "last_error_type": "",
+            "last_target_session": "",
+            "completed_qq_targets": [],
+        },
+    ]
+    forwarder.storage = SimpleNamespace(get_all_pending=MagicMock(return_value=pending))
+
+    snapshot = forwarder.get_queue_items_snapshot(limit=3, now=1000.0)
+
+    assert snapshot["total"] == 4
+    assert snapshot["retrying_count"] == 1
+    assert [item["id"] for item in snapshot["items"]] == [2, 4, 3]
+    retrying = snapshot["items"][0]
+    assert retrying["retry_count"] == 2
+    assert retrying["retry_in_sec"] == 150.0
+    assert retrying["last_error_type"] == "timeout"
+    assert retrying["completed_qq_targets"] == ["aiocqhttp:GroupMessage:2"]
+
+
+@pytest.mark.asyncio
+async def test_send_test_message_delegates_to_qq_sender():
+    forwarder_module = load_forwarder_module()
+    forwarder = forwarder_module.Forwarder.__new__(forwarder_module.Forwarder)
+    expected = {
+        "target": "aiocqhttp:GroupMessage:1",
+        "message_ids": ["1"],
+        "text": "hi",
+    }
+    forwarder.qq_sender = SimpleNamespace(
+        send_test_message=AsyncMock(return_value=expected)
+    )
+
+    result = await forwarder.send_test_message("123", text="hi")
+
+    forwarder.qq_sender.send_test_message.assert_awaited_once_with("123", text="hi")
+    assert result == expected
+
+    forwarder.qq_sender = None
+    with pytest.raises(RuntimeError, match="QQ 发送器未初始化"):
+        await forwarder.send_test_message("123")

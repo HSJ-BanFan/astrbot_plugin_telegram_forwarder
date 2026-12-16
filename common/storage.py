@@ -370,6 +370,55 @@ class Storage:
         if changed:
             self.save()
 
+    def reset_pending_retry_backoff(
+        self, channel_name: str, msg_ids: list[int] | None = None
+    ) -> int:
+        """Clear retry backoff without discarding partial delivery progress."""
+        channel_data = self.persistence.get("channels", {}).get(channel_name)
+        if not isinstance(channel_data, dict):
+            return 0
+
+        id_set = set(msg_ids) if msg_ids is not None else None
+        if id_set is not None and not id_set:
+            return 0
+
+        updated = 0
+        for item in channel_data.get("pending_queue", []):
+            if id_set is not None and item.get("id") not in id_set:
+                continue
+            needs_reset = (
+                item.get("retry_count", 0) != 0
+                or item.get("next_retry_at", 0) != 0
+                or bool(item.get("last_error_type", ""))
+                or bool(item.get("last_error_code", ""))
+            )
+            if not needs_reset:
+                continue
+            item.update(
+                {
+                    "retry_count": 0,
+                    "next_retry_at": 0,
+                    "last_error_type": "",
+                    "last_error_code": "",
+                }
+            )
+            updated += 1
+
+        if updated:
+            self.save()
+        return updated
+
+    def remove_pending_item(self, channel_name: str, msg_id: int) -> bool:
+        """Remove one pending item and report whether it existed."""
+        channel_data = self.persistence.get("channels", {}).get(channel_name)
+        if not isinstance(channel_data, dict):
+            return False
+        pending_queue = channel_data.get("pending_queue", [])
+        if not any(item.get("id") == msg_id for item in pending_queue):
+            return False
+        self.remove_ids_from_pending(channel_name, [msg_id])
+        return True
+
     def cleanup_expired_pending(
         self,
         retention_seconds: int,

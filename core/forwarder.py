@@ -3,6 +3,7 @@ import math
 import re
 import time
 from contextlib import nullcontext, suppress
+from copy import copy as shallow_copy
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -76,6 +77,22 @@ def _extract_flood_wait_seconds(exc: Exception) -> int | None:
 
 def _pending_item_key(item: dict) -> PendingMessageKey:
     return item["channel"], item["id"]
+
+
+def _resolve_album_merge_enabled(forward_cfg: dict) -> bool:
+    raw = forward_cfg.get("qq_album_merge")
+    if raw is None:
+        return True
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        value = raw.strip().lower()
+        if value in {"false", "0", "no", "n", "off", "关闭", "关", "否"}:
+            return False
+        if value in {"true", "1", "yes", "y", "on", "开启", "开", "是"}:
+            return True
+        return True
+    return bool(raw)
 
 
 def _pending_item_keys(items: list[dict]) -> set[PendingMessageKey]:
@@ -248,6 +265,434 @@ class Forwarder:
         if callable(batch_save):
             return batch_save()
         return nullcontext()
+
+    @staticmethod
+    def _normalize_optional_queue_channel(channel: str | None) -> str | None:
+        raw = str(channel or "").strip()
+        if not raw or raw.lower() == "all":
+            return None
+        return normalize_telegram_channel_name(raw)
+
+    def get_queue_items_snapshot(
+        self, limit: int = 50, now: float | None = None
+    ) -> dict[str, object]:
+        """Return a read-only snapshot of pending queue items."""
+        current_ts = time.time() if now is None else float(now)
+        try:
+            parsed_limit = int(limit)
+        except (TypeError, ValueError):
+            parsed_limit = 50
+        parsed_limit = max(1, min(500, parsed_limit))
+        try:
+            all_pending = list(self.storage.get_all_pending() or [])
+        except Exception:
+            all_pending = []
+
+        retrying_count = 0
+        items: list[dict[str, object]] = []
+        for raw in all_pending:
+            if not isinstance(raw, dict):
+                continue
+            try:
+                retry_count = int(raw.get("retry_count", 0) or 0)
+            except (TypeError, ValueError):
+                retry_count = 0
+            try:
+                next_retry_at = float(raw.get("next_retry_at", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                next_retry_at = 0.0
+            try:
+                item_time = float(raw.get("time", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                item_time = 0.0
+            is_retrying = retry_count > 0 or next_retry_at > current_ts
+            if is_retrying:
+                retrying_count += 1
+            items.append(
+                {
+                    "channel": raw.get("channel", ""),
+                    "id": raw.get("id"),
+                    "time": item_time,
+                    "grouped_id": raw.get("grouped_id"),
+                    "is_monitored": bool(raw.get("is_monitored", False)),
+                    "retry_count": retry_count,
+                    "next_retry_at": next_retry_at,
+                    "retry_in_sec": max(0.0, next_retry_at - current_ts),
+                    "last_error_type": str(raw.get("last_error_type", "") or ""),
+                    "last_target_session": str(
+                        raw.get("last_target_session", "") or ""
+                    ),
+                    "completed_qq_targets": list(
+                        raw.get("completed_qq_targets", []) or []
+                    ),
+                    "_is_retrying": is_retrying,
+                }
+            )
+        items.sort(
+            key=lambda item: (
+                0 if item.get("_is_retrying") else 1,
+                -float(item.get("time", 0.0) or 0.0),
+            )
+        )
+        trimmed = []
+        for item in items[:parsed_limit]:
+            item.pop("_is_retrying", None)
+            trimmed.append(item)
+        return {
+            "total": len(all_pending),
+            "retrying_count": retrying_count,
+            "items": trimmed,
+        }
+
+    def retry_pending_items(
+        self, channel: str | None = None, msg_id: int | None = None
+    ) -> int:
+        """Clear retry backoff for pending items while preserving partial sends."""
+        normalized_channel = self._normalize_optional_queue_channel(channel)
+        normalized_msg_id: int | None = None
+        if msg_id is not None and str(msg_id).strip() != "":
+            try:
+                normalized_msg_id = int(msg_id)
+            except (TypeError, ValueError):
+                return 0
+        storage = self.storage
+        reset_backoff = getattr(storage, "reset_pending_retry_backoff", None)
+        if callable(reset_backoff):
+            if normalized_channel is None:
+                channels: list[str] = []
+                persistence = getattr(storage, "persistence", None)
+                if isinstance(persistence, dict):
+                    stored_channels = persistence.get("channels", {})
+                    if isinstance(stored_channels, dict):
+                        channels = [str(name) for name in stored_channels.keys()]
+                if not channels:
+                    try:
+                        channels = list(
+                            dict.fromkeys(
+                                str(item.get("channel"))
+                                for item in storage.get_all_pending()
+                                if item.get("channel")
+                            )
+                        )
+                    except Exception:
+                        channels = []
+            else:
+                channels = [normalized_channel]
+            updated = 0
+            with self._storage_batch():
+                for channel_name in channels:
+                    updated += int(
+                        reset_backoff(
+                            channel_name,
+                            [normalized_msg_id]
+                            if normalized_msg_id is not None
+                            else None,
+                        )
+                        or 0
+                    )
+            return updated
+
+        def _reset_item(item: dict) -> bool:
+            if normalized_msg_id is not None and item.get("id") != normalized_msg_id:
+                return False
+            if not (
+                item.get("retry_count", 0)
+                or item.get("next_retry_at", 0)
+                or item.get("last_error_type", "")
+                or item.get("last_error_code", "")
+            ):
+                return False
+            item.update(
+                {
+                    "retry_count": 0,
+                    "next_retry_at": 0,
+                    "last_error_type": "",
+                    "last_error_code": "",
+                }
+            )
+            return True
+
+        updated = 0
+        persistence = getattr(storage, "persistence", None)
+        if isinstance(persistence, dict) and isinstance(
+            persistence.get("channels"), dict
+        ):
+            for ch_name, channel_data in persistence["channels"].items():
+                if normalized_channel is not None and ch_name != normalized_channel:
+                    continue
+                if not isinstance(channel_data, dict):
+                    continue
+                for item in channel_data.get("pending_queue", []):
+                    if isinstance(item, dict) and _reset_item(item):
+                        updated += 1
+        elif callable(getattr(storage, "get_channel_data", None)):
+            data = (
+                storage.get_channel_data(normalized_channel)
+                if normalized_channel is not None
+                else {}
+            )
+            if isinstance(data, dict):
+                for item in data.get("pending_queue", []):
+                    if isinstance(item, dict) and _reset_item(item):
+                        updated += 1
+        elif isinstance(getattr(storage, "pending", None), list):
+            for item in storage.pending:
+                if not isinstance(item, dict):
+                    continue
+                if (
+                    normalized_channel is not None
+                    and item.get("channel") != normalized_channel
+                ):
+                    continue
+                if _reset_item(item):
+                    updated += 1
+        if updated and callable(getattr(storage, "save", None)):
+            storage.save()
+        return updated
+
+    def remove_pending_item(self, channel: str, msg_id: int) -> bool:
+        """Remove a single pending item from a channel queue."""
+        normalized_channel = normalize_telegram_channel_name(
+            str(channel or "").strip()
+        )
+        if not normalized_channel:
+            return False
+        try:
+            normalized_msg_id = int(msg_id)
+        except (TypeError, ValueError):
+            return False
+
+        storage = self.storage
+        remover = getattr(storage, "remove_pending_item", None)
+        if callable(remover):
+            with self._storage_batch():
+                return bool(remover(normalized_channel, normalized_msg_id))
+
+        remove_ids = getattr(storage, "remove_ids_from_pending", None)
+        if not callable(remove_ids):
+            return False
+        exists = False
+        get_data = getattr(storage, "get_channel_data", None)
+        if callable(get_data):
+            data = get_data(normalized_channel)
+            if isinstance(data, dict):
+                exists = any(
+                    isinstance(item, dict) and item.get("id") == normalized_msg_id
+                    for item in data.get("pending_queue", [])
+                )
+        if not exists:
+            persistence = getattr(storage, "persistence", None)
+            if isinstance(persistence, dict):
+                channel_data = (
+                    persistence.get("channels", {}) or {}
+                ).get(normalized_channel)
+                if isinstance(channel_data, dict):
+                    exists = any(
+                        isinstance(item, dict)
+                        and item.get("id") == normalized_msg_id
+                        for item in channel_data.get("pending_queue", [])
+                    )
+        if not exists:
+            return False
+        with self._storage_batch():
+            remove_ids(normalized_channel, [normalized_msg_id])
+        return True
+
+    @staticmethod
+    def _message_type_label(msg: Message) -> str:
+        if getattr(msg, "photo", None):
+            return "图片"
+        if getattr(msg, "video", None):
+            return "视频"
+        if getattr(msg, "voice", None) or getattr(msg, "audio", None):
+            return "音频"
+        if getattr(msg, "document", None):
+            return "文件"
+        return "文字"
+
+    @staticmethod
+    def _message_declared_file_size(msg: Message) -> int:
+        media = getattr(msg, "media", None)
+        document = getattr(media, "document", None) if media else None
+        if document is not None and hasattr(document, "size"):
+            try:
+                return int(getattr(document, "size", 0) or 0)
+            except (TypeError, ValueError):
+                pass
+        file_obj = getattr(msg, "file", None)
+        if file_obj is not None and hasattr(file_obj, "size"):
+            try:
+                return int(getattr(file_obj, "size", 0) or 0)
+            except (TypeError, ValueError):
+                return 0
+        return 0
+
+    async def dry_run_channel(
+        self, channel_name: str, limit: int = 10
+    ) -> dict[str, object]:
+        """Read-only preview of how latest channel messages would be handled."""
+        channel = normalize_telegram_channel_name(str(channel_name or "").strip())
+        if not channel:
+            raise ValueError("频道名不能为空")
+        try:
+            parsed_limit = int(limit)
+        except (TypeError, ValueError):
+            parsed_limit = 10
+        limit = max(1, min(20, parsed_limit))
+
+        if not await self._ensure_client_ready():
+            raise RuntimeError("Telegram 客户端未连接或未授权")
+
+        effective_cfg = self._get_effective_config(channel)
+        global_cfg = self.config.get("forward_config", {})
+
+        raw_messages = await self.client.get_messages(
+            to_telethon_entity(channel), limit=limit
+        )
+        if raw_messages is None:
+            raw_messages = []
+        elif not isinstance(raw_messages, list):
+            raw_messages = [raw_messages]
+        messages = [
+            msg
+            for msg in raw_messages
+            if msg is not None and getattr(msg, "id", None) is not None
+        ]
+        messages.sort(key=lambda msg: msg.id)
+
+        copies = [shallow_copy(msg) for msg in messages]
+        merged_pairs = self.message_merger.merge_messages(
+            [(channel, msg) for msg in copies]
+        )
+        merge_group_by_id: dict[object, object] = {}
+        for _, merged_msg in merged_pairs:
+            msg_id = getattr(merged_msg, "id", None)
+            if msg_id is not None:
+                merge_group_by_id[msg_id] = getattr(
+                    merged_msg, "_merge_group_id", None
+                )
+
+        forward_types = set(effective_cfg.get("forward_types", []))
+        max_file_size = effective_cfg.get("max_file_size", 0) or 0
+        filter_spoiler = bool(effective_cfg.get("filter_spoiler_messages", False))
+
+        prelim: list[dict[str, object]] = []
+        album_filter_reasons: dict[object, str] = {}
+        for msg in messages:
+            msg_type = self._message_type_label(msg)
+            decision = "forward"
+            reason = ""
+            if msg_type not in forward_types:
+                decision, reason = "filtered", f"类型 {msg_type} 不在转发类型中"
+            elif max_file_size and msg_type != "图片":
+                if self._message_declared_file_size(msg) > max_file_size * 1024 * 1024:
+                    decision, reason = (
+                        "filtered",
+                        f"文件大小超过限制 ({max_file_size} MB)",
+                    )
+            if (
+                decision == "forward"
+                and filter_spoiler
+                and self._is_spoiler_message(msg)
+            ):
+                decision, reason = "filtered", "遮罩/剧透消息"
+            if decision == "forward" and self._is_text_filter_matched(
+                msg, effective_cfg
+            ):
+                decision, reason = "filtered", "命中文本过滤规则"
+
+            grouped_id = getattr(msg, "grouped_id", None)
+            if (
+                grouped_id
+                and decision == "filtered"
+                and reason in ("遮罩/剧透消息", "命中文本过滤规则")
+            ):
+                album_filter_reasons.setdefault(grouped_id, reason)
+
+            preview = self._build_message_search_text(msg).strip()
+            preview = re.sub(r"\s+", " ", preview)
+            if len(preview) > 80:
+                preview = preview[:77] + "..."
+            msg_date = getattr(msg, "date", None)
+            if isinstance(msg_date, datetime):
+                date_value: float = msg_date.timestamp()
+            elif isinstance(msg_date, (int, float)):
+                date_value = float(msg_date)
+            else:
+                date_value = 0.0
+            prelim.append(
+                {
+                    "id": msg.id,
+                    "date": date_value,
+                    "type": msg_type,
+                    "text_preview": preview,
+                    "grouped_id": grouped_id,
+                    "merge_group_id": merge_group_by_id.get(msg.id),
+                    "monitored": bool(
+                        self._is_monitor_matched(msg, effective_cfg)
+                    ),
+                    "decision": decision,
+                    "reason": reason,
+                }
+            )
+
+        for item in prelim:
+            if item["decision"] == "filtered":
+                continue
+            grouped_id = item.get("grouped_id")
+            if grouped_id and grouped_id in album_filter_reasons:
+                item["decision"] = "filtered"
+                item["reason"] = "同相册消息命中过滤"
+
+        summary = {
+            "total": len(prelim),
+            "would_forward": sum(
+                1 for item in prelim if item["decision"] == "forward"
+            ),
+            "would_filter": sum(
+                1 for item in prelim if item["decision"] == "filtered"
+            ),
+            "monitored_hits": sum(1 for item in prelim if item["monitored"]),
+        }
+
+        visual_enabled = []
+        if global_cfg.get("ai_filter_enabled", False):
+            visual_enabled.append("AI 内容过滤")
+        if global_cfg.get("qr_filter_enabled", False):
+            visual_enabled.append("本地二维码过滤")
+        if effective_cfg.get("filter_qr_code_images", False):
+            visual_enabled.append("二维码图片过滤")
+        visual_filters_note = (
+            "已启用视觉相关过滤（"
+            + "、".join(visual_enabled)
+            + "）；Dry-Run 不下载媒体、不调用 AI 或二维码检测，实际发送时才会执行。"
+            if visual_enabled
+            else ""
+        )
+
+        return {
+            "channel": channel,
+            "effective_targets": {
+                "qq": list(
+                    effective_cfg.get("effective_target_qq_sessions", []) or []
+                ),
+                "telegram": str(self.config.get("target_channel", "") or "").strip(),
+            },
+            "album_merge": bool(_resolve_album_merge_enabled(global_cfg)),
+            "visual_filters_note": visual_filters_note,
+            "summary": summary,
+            "items": prelim,
+        }
+
+    async def send_test_message(
+        self, target: str, text: str | None = None
+    ) -> dict[str, object]:
+        """Delegate a diagnostic send to the QQ sender."""
+        qq_sender = getattr(self, "qq_sender", None)
+        send_test = getattr(qq_sender, "send_test_message", None)
+        if not callable(send_test):
+            raise RuntimeError("QQ 发送器未初始化")
+        return await send_test(target, text=text)
 
     def _sync_client_refs(self):
         """保持 Forwarder 内部 client 引用与 wrapper 最新 client 一致。"""

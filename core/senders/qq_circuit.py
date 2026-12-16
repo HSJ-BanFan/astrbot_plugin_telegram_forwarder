@@ -53,3 +53,40 @@ def record_target_failure(
 def record_target_success(circuit_state: CircuitState, target_session: str) -> None:
     """目标发送成功后清除其熔断状态。"""
     circuit_state.pop(target_session, None)
+
+
+def snapshot_target_circuits(
+    circuit_state: CircuitState, now_ts: float
+) -> dict[str, dict[str, float | int | bool]]:
+    """Return a read-only snapshot of open or recently failing targets."""
+    snapshot: dict[str, dict[str, float | int | bool]] = {}
+    for target_session, circuit in circuit_state.items():
+        if not isinstance(circuit, dict):
+            continue
+        consecutive_failures = int(circuit.get("consecutive_failures", 0) or 0)
+        open_until = float(circuit.get("open_until", 0.0) or 0.0)
+        is_open = open_until > now_ts
+        if not is_open and consecutive_failures <= 0:
+            continue
+        snapshot[target_session] = {
+            "consecutive_failures": consecutive_failures,
+            "is_open": is_open,
+            "open_until": open_until,
+            "remaining_sec": max(0.0, open_until - now_ts) if is_open else 0.0,
+        }
+    return snapshot
+
+
+def reset_target_circuit(
+    circuit_state: CircuitState, target_session: str | None = None
+) -> int:
+    """Reset all target circuits or a single target; return entries cleared."""
+    normalized = str(target_session).strip() if target_session is not None else ""
+    if not normalized or normalized.lower() == "all":
+        cleared = len(circuit_state)
+        circuit_state.clear()
+        return cleared
+    if normalized in circuit_state:
+        circuit_state.pop(normalized, None)
+        return 1
+    return 0

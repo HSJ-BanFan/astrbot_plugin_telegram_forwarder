@@ -29,7 +29,13 @@ from .qq_batch_builder import (
     ProcessedBatchData,
     build_processed_batches,
 )
-from .qq_circuit import record_target_failure, record_target_success, target_is_open
+from .qq_circuit import (
+    record_target_failure,
+    record_target_success,
+    reset_target_circuit as _reset_target_circuit,
+    snapshot_target_circuits as _snapshot_target_circuits,
+    target_is_open,
+)
 from .qq_dispatcher import dispatch_processed_batches_to_targets, send_processed_batch
 from .qq_file_fallback import handle_file_send_failure, resolve_apk_fallback_policy
 from .qq_log_policy import QQLogPolicy
@@ -80,6 +86,7 @@ QQ_LARGE_FILE_GRACE_THRESHOLD_BYTES = 10 * 1024 * 1024
 QQ_LARGE_FILE_GRACE_STEP_BYTES = 10 * 1024 * 1024
 QQ_LARGE_FILE_GRACE_STEP_SEC = 5.0
 QQ_MAX_INITIAL_SEND_TIMEOUT_SEC = 300.0
+DEFAULT_TEST_MESSAGE = "✅ Telegram Forwarder 测试消息：QQ 发送链路正常。"
 MEDIA_SEND_KINDS = {
     "audio_record",
     "audio_file",
@@ -528,6 +535,57 @@ class QQSender:
 
     def _record_target_success(self, target_session: str) -> None:
         record_target_success(self._target_circuit, target_session)
+
+    def get_target_circuit_snapshot(
+        self, now_ts: float | None = None
+    ) -> dict[str, dict[str, float | int | bool]]:
+        """Return a read-only snapshot of QQ target circuit breakers."""
+        current = time.time() if now_ts is None else float(now_ts)
+        circuit = getattr(self, "_target_circuit", None)
+        if not isinstance(circuit, dict):
+            return {}
+        return _snapshot_target_circuits(circuit, current)
+
+    def reset_target_circuit(self, target_session: str | None = None) -> int:
+        """Reset one QQ target circuit, or all when target is empty/'all'."""
+        circuit = getattr(self, "_target_circuit", None)
+        if not isinstance(circuit, dict):
+            return 0
+        return _reset_target_circuit(circuit, target_session)
+
+    async def send_test_message(
+        self, target: str, text: str | None = None
+    ) -> dict[str, object]:
+        """Send a single plain-text diagnostic message to one QQ target."""
+        raw_target = str(target or "").strip()
+        if not raw_target:
+            raise ValueError("QQ 目标不能为空")
+
+        session_targets_cfg, numeric_group_ids = self._split_qq_targets([raw_target])
+        if not session_targets_cfg and not numeric_group_ids:
+            raise ValueError(f"无效的 QQ 目标：{raw_target}")
+
+        preferred_platform_ids = self._session_platform_ids(session_targets_cfg)
+        await self._bootstrap_qq_runtime(preferred_platform_ids=preferred_platform_ids)
+        resolved_sessions = self._resolve_context_target_sessions([raw_target])
+        if not resolved_sessions:
+            raise ValueError(f"无法解析 QQ 目标会话：{raw_target}")
+        resolved_session = resolved_sessions[0]
+
+        custom_text = str(text or "").strip()
+        final_text = (custom_text or DEFAULT_TEST_MESSAGE)[:200]
+        chain = MessageChain([Plain(final_text)])
+        message_ids = await self._send_with_timeout(
+            resolved_session,
+            chain,
+            send_kind="plain",
+            source_channel="__test__",
+        )
+        return {
+            "target": resolved_session,
+            "message_ids": list(message_ids or []),
+            "text": final_text,
+        }
 
     async def _bootstrap_qq_runtime(
         self, preferred_platform_ids: list[str] | None = None

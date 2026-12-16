@@ -4151,3 +4151,92 @@ class TestOneBotMediaCache:
         assert second == []
         assert third == []
         assert attempts == 2
+
+
+class TestCircuitDiagnosticsAndTestSend:
+    def test_target_circuit_snapshot_and_reset(self, qq_module):
+        sender = qq_module.QQSender(
+            context=MagicMock(), config={}, downloader=MagicMock()
+        )
+        sender._target_circuit = {
+            "g1": {"consecutive_failures": 3, "open_until": 200.0},
+            "g2": {"consecutive_failures": 1, "open_until": 0.0},
+        }
+
+        snapshot = sender.get_target_circuit_snapshot(now_ts=100.0)
+
+        assert snapshot["g1"]["is_open"] is True
+        assert snapshot["g1"]["remaining_sec"] == 100.0
+        assert snapshot["g2"]["is_open"] is False
+        assert sender.reset_target_circuit("g1") == 1
+        assert "g1" not in sender._target_circuit
+        assert sender.reset_target_circuit("missing") == 0
+        assert sender.reset_target_circuit("all") == 1
+        assert sender._target_circuit == {}
+
+    @pytest.mark.asyncio
+    async def test_send_test_message_full_session_and_default_text(self, qq_module):
+        sender = qq_module.QQSender(
+            context=MagicMock(), config={}, downloader=MagicMock()
+        )
+        sender.platform_id = "aiocqhttp"
+        sender._bootstrap_qq_runtime = AsyncMock()
+        sender._send_with_timeout = AsyncMock(return_value=["101", "102"])
+
+        result = await sender.send_test_message("aiocqhttp:GroupMessage:123456")
+
+        sender._bootstrap_qq_runtime.assert_awaited_once_with(
+            preferred_platform_ids=["aiocqhttp"]
+        )
+        args, kwargs = sender._send_with_timeout.await_args
+        assert args[0] == "aiocqhttp:GroupMessage:123456"
+        assert args[1].chain[0].text == qq_module.DEFAULT_TEST_MESSAGE
+        assert kwargs["send_kind"] == "plain"
+        assert kwargs["source_channel"] == "__test__"
+        assert result == {
+            "target": "aiocqhttp:GroupMessage:123456",
+            "message_ids": ["101", "102"],
+            "text": qq_module.DEFAULT_TEST_MESSAGE,
+        }
+
+    @pytest.mark.asyncio
+    async def test_send_test_message_numeric_target_trims_and_truncates_text(
+        self, qq_module
+    ):
+        sender = qq_module.QQSender(
+            context=MagicMock(), config={}, downloader=MagicMock()
+        )
+        sender.platform_id = "aiocqhttp"
+        sender._bootstrap_qq_runtime = AsyncMock()
+        sender._send_with_timeout = AsyncMock(return_value=["201"])
+        long_text = "  " + ("测" * 260) + "  "
+
+        result = await sender.send_test_message("123456", text=long_text)
+
+        sender._bootstrap_qq_runtime.assert_awaited_once_with(
+            preferred_platform_ids=[]
+        )
+        args, kwargs = sender._send_with_timeout.await_args
+        assert args[0] == "aiocqhttp:GroupMessage:123456"
+        assert args[1].chain[0].text == "测" * 200
+        assert result["target"] == "aiocqhttp:GroupMessage:123456"
+        assert result["message_ids"] == ["201"]
+        assert result["text"] == "测" * 200
+        assert kwargs["source_channel"] == "__test__"
+
+    @pytest.mark.asyncio
+    async def test_send_test_message_rejects_empty_or_invalid_target(self, qq_module):
+        sender = qq_module.QQSender(
+            context=MagicMock(), config={}, downloader=MagicMock()
+        )
+        sender._bootstrap_qq_runtime = AsyncMock()
+        sender._send_with_timeout = AsyncMock()
+
+        with pytest.raises(ValueError):
+            await sender.send_test_message("   ")
+        with pytest.raises(ValueError):
+            await sender.send_test_message("not-a-target")
+        with pytest.raises(ValueError):
+            await sender.send_test_message("123456")  # no platform_id resolved
+
+        sender._send_with_timeout.assert_not_awaited()

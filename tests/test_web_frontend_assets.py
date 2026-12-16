@@ -204,6 +204,75 @@ def test_dashboard_backend_registers_page_api_namespace() -> None:
     assert '"tgChannels": tg_channels' in text
 
 
+def test_overview_health_queue_and_diagnostics_are_wired() -> None:
+    required_html_ids = (
+        "channelHealthList",
+        "circuitList",
+        "resetAllCircuitsBtn",
+        "queueDetailList",
+        "retryAllQueueBtn",
+        "dryRunChannelInput",
+        "dryRunChannelOptions",
+        "dryRunLimitInput",
+        "runDryRunBtn",
+        "dryRunResult",
+        "testSendTargetInput",
+        "testSendTargetOptions",
+        "testSendTextInput",
+        "runTestSendBtn",
+        "testSendResult",
+    )
+    cached_ids = (
+        "channelHealthList",
+        "circuitList",
+        "resetAllCircuitsBtn",
+        "queueDetailList",
+        "retryAllQueueBtn",
+        "dryRunChannelInput",
+        "dryRunLimitInput",
+        "runDryRunBtn",
+        "dryRunResult",
+        "testSendTargetInput",
+        "testSendTextInput",
+        "runTestSendBtn",
+        "testSendResult",
+    )
+    endpoints = (
+        "/api/runtime/reset-circuit",
+        "/api/runtime/retry-queue",
+        "/api/runtime/remove-queue-item",
+        "/api/runtime/dry-run",
+        "/api/runtime/test-send",
+    )
+    for root, asset_root in (
+        (ROOT / "web", WEB_ASSETS),
+        (PAGE_ROOT, PAGE_ASSETS),
+    ):
+        html = (root / "index.html").read_text(encoding="utf-8")
+        for element_id in required_html_ids:
+            assert f'id="{element_id}"' in html
+        assert "onclick=" not in html
+
+        app_text = (asset_root / "app.js").read_text(encoding="utf-8")
+        for element_id in cached_ids:
+            assert f'"{element_id}"' in app_text
+
+        overview_text = (asset_root / "js" / "ui_overview.js").read_text(
+            encoding="utf-8"
+        )
+        for endpoint in endpoints:
+            assert f'apiRequest("{endpoint}", "POST"' in overview_text
+        assert "window.confirm(" in overview_text
+        assert "data-reset-circuit" in overview_text
+        assert "data-remove-queue" in overview_text
+        assert "⚡ 监听命中" in overview_text
+
+        config_text = (asset_root / "js" / "config.js").read_text(encoding="utf-8")
+        assert 'key: "channel_fetch_concurrency"' in config_text
+        assert 'key: "media_download_concurrency"' in config_text
+        assert 'key: "qq_target_send_concurrency"' in config_text
+
+
 def test_dashboard_page_stylesheet_is_self_contained() -> None:
     text = (PAGE_ASSETS / "style.css").read_text(encoding="utf-8")
 

@@ -1744,6 +1744,346 @@ async def test_runtime_clear_queue_uses_forwarder_queue_clear(web_admin):
     assert "failed_channel" in result["message"]
 
 
+def _status_forwarder_stub(**overrides):
+    pending = overrides.pop("pending", [])
+    forwarder = SimpleNamespace(
+        storage=SimpleNamespace(get_all_pending=MagicMock(return_value=pending)),
+        stats={},
+        _send_dispatch_lock=asyncio.Lock(),
+        _global_send_lock=asyncio.Lock(),
+        _channel_locks={},
+        **overrides,
+    )
+    return forwarder
+
+
+def test_status_includes_health_circuits_and_queue_snapshot(web_admin):
+    health = {
+        "demo": {
+            "status": "flood_wait",
+            "flood_wait_remaining_sec": 30.0,
+            "last_error": "FloodWait (30s)",
+        }
+    }
+    circuits = {
+        "aiocqhttp:GroupMessage:1": {
+            "consecutive_failures": 3,
+            "is_open": True,
+            "open_until": 200.0,
+            "remaining_sec": 100.0,
+        }
+    }
+    queue_items = [
+        {
+            "channel": "demo",
+            "id": 9,
+            "retry_count": 2,
+            "retry_in_sec": 45.0,
+            "last_error_type": "timeout",
+        }
+    ]
+    web_admin.plugin.client_wrapper = SimpleNamespace(
+        client=None,
+        is_connected=MagicMock(return_value=True),
+        is_authorized=MagicMock(return_value=False),
+    )
+    web_admin.plugin.scheduler = None
+    web_admin.plugin.forwarder = _status_forwarder_stub(
+        pending=[{"channel": "demo", "id": 9}],
+        get_channel_health_snapshot=MagicMock(return_value=health),
+        qq_sender=SimpleNamespace(
+            get_target_circuit_snapshot=MagicMock(return_value=circuits)
+        ),
+        get_queue_items_snapshot=MagicMock(
+            return_value={
+                "total": 1,
+                "retrying_count": 1,
+                "items": queue_items,
+            }
+        ),
+    )
+
+    result = asyncio.run(web_admin.server.get_status())
+
+    assert result["channels"]["health"] == health
+    assert result["qq_circuits"] == circuits
+    assert result["queue"]["total"] == 1
+    assert result["queue"]["retrying_count"] == 1
+    assert result["queue"]["items"] == queue_items
+    web_admin.plugin.forwarder.get_queue_items_snapshot.assert_called_once_with(
+        limit=50
+    )
+
+
+def test_status_gracefully_handles_missing_snapshot_helpers(web_admin):
+    web_admin.plugin.client_wrapper = SimpleNamespace(
+        client=None,
+        is_connected=MagicMock(return_value=False),
+        is_authorized=MagicMock(return_value=False),
+    )
+    web_admin.plugin.scheduler = None
+    web_admin.plugin.forwarder = _status_forwarder_stub(pending=[])
+
+    result = asyncio.run(web_admin.server.get_status())
+
+    assert result["channels"]["health"] == {}
+    assert result["qq_circuits"] == {}
+    assert result["queue"]["retrying_count"] == 0
+    assert result["queue"]["items"] == []
+
+
+@pytest.mark.asyncio
+async def test_runtime_reset_circuit_all_and_single(web_admin):
+    reset = MagicMock(side_effect=[2, 1])
+    web_admin.plugin.forwarder = SimpleNamespace(
+        qq_sender=SimpleNamespace(reset_target_circuit=reset)
+    )
+
+    all_result = await web_admin.server.runtime_reset_circuit({"target": "all"})
+    single_result = await web_admin.server.runtime_reset_circuit(
+        {"target": "aiocqhttp:GroupMessage:1"}
+    )
+
+    assert reset.call_args_list[0].args == (None,)
+    assert reset.call_args_list[1].args == ("aiocqhttp:GroupMessage:1",)
+    assert all_result["cleared"] == 2
+    assert all_result["target"] == "all"
+    assert "清除 2 个" in all_result["message"]
+    assert single_result["cleared"] == 1
+    assert single_result["target"] == "aiocqhttp:GroupMessage:1"
+    operations = web_admin.server._runtime_operation_snapshots()
+    assert operations[0]["label"] == "重置 QQ 熔断"
+    assert operations[0]["status"] == "success"
+
+
+@pytest.mark.asyncio
+async def test_runtime_reset_circuit_requires_qq_sender(web_admin):
+    web_admin.plugin.forwarder = SimpleNamespace(qq_sender=None)
+
+    with pytest.raises(web_admin.module.WebAdminError):
+        await web_admin.server.runtime_reset_circuit({"target": "all"})
+
+
+@pytest.mark.asyncio
+async def test_runtime_retry_queue_validates_and_triggers_send(web_admin):
+    retry = MagicMock(return_value=2)
+    send = AsyncMock(return_value=None)
+    web_admin.plugin.forwarder = SimpleNamespace(
+        retry_pending_items=retry,
+        send_pending_messages=send,
+    )
+
+    result = await web_admin.server.runtime_retry_queue(
+        {"channel": "@demo", "msg_id": "5", "send_now": True}
+    )
+    await asyncio.gather(*list(web_admin.server._runtime_tasks))
+
+    retry.assert_called_once_with("demo", 5)
+    send.assert_awaited_once_with(force_immediate=True)
+    assert result["retried"] == 2
+    assert result["send_triggered"] is True
+    assert "已触发立即发送" in result["message"]
+
+    with pytest.raises(web_admin.module.WebAdminError):
+        await web_admin.server.runtime_retry_queue({"msg_id": "abc"})
+
+    retry.reset_mock()
+    send.reset_mock()
+    no_send = await web_admin.server.runtime_retry_queue({"send_now": False})
+    retry.assert_called_once_with(None, None)
+    send.assert_not_awaited()
+    assert no_send["retried"] == 2
+    assert no_send["send_triggered"] is False
+
+
+@pytest.mark.asyncio
+async def test_runtime_remove_queue_item_validates_and_removes(web_admin):
+    remove = MagicMock(side_effect=[True, False])
+    web_admin.plugin.forwarder = SimpleNamespace(remove_pending_item=remove)
+
+    removed = await web_admin.server.runtime_remove_queue_item(
+        {"channel": "@demo", "msg_id": 7}
+    )
+    missing = await web_admin.server.runtime_remove_queue_item(
+        {"channel": "demo", "msg_id": "8"}
+    )
+
+    assert remove.call_args_list[0].args == ("demo", 7)
+    assert remove.call_args_list[1].args == ("demo", 8)
+    assert removed == {
+        "removed": True,
+        "channel": "demo",
+        "msg_id": 7,
+        "message": "已从 demo 的待发送队列移除消息 #7。",
+    }
+    assert missing["removed"] is False
+    assert "未找到待移除的消息" in missing["message"]
+
+    with pytest.raises(web_admin.module.WebAdminError):
+        await web_admin.server.runtime_remove_queue_item({"msg_id": 7})
+    with pytest.raises(web_admin.module.WebAdminError):
+        await web_admin.server.runtime_remove_queue_item(
+            {"channel": "demo", "msg_id": "bad"}
+        )
+    with pytest.raises(web_admin.module.WebAdminError):
+        await web_admin.server.runtime_remove_queue_item(
+            {"channel": "demo", "msg_id": 0}
+        )
+
+
+@pytest.mark.asyncio
+async def test_runtime_dry_run_clamps_limit_and_validates_channel(web_admin):
+    dry_run = AsyncMock(
+        return_value={
+            "channel": "demo",
+            "summary": {"total": 0},
+            "items": [],
+        }
+    )
+    web_admin.plugin.forwarder = SimpleNamespace(dry_run_channel=dry_run)
+
+    result = await web_admin.server.runtime_dry_run(
+        {"channel": "@demo", "limit": 99}
+    )
+    await web_admin.server.runtime_dry_run({"channel": "demo", "limit": -3})
+
+    assert dry_run.call_args_list[0].args == ("demo",)
+    assert dry_run.call_args_list[0].kwargs == {"limit": 20}
+    assert dry_run.call_args_list[1].kwargs == {"limit": 1}
+    assert result["channel"] == "demo"
+
+    with pytest.raises(web_admin.module.WebAdminError):
+        await web_admin.server.runtime_dry_run({})
+    with pytest.raises(web_admin.module.WebAdminError):
+        await web_admin.server.runtime_dry_run({"channel": "demo", "limit": "bad"})
+
+
+@pytest.mark.asyncio
+async def test_runtime_test_send_records_operation_and_validates(web_admin):
+    send_test = AsyncMock(
+        return_value={
+            "target": "aiocqhttp:GroupMessage:123",
+            "message_ids": ["1"],
+            "text": "hi",
+        }
+    )
+    web_admin.plugin.forwarder = SimpleNamespace(send_test_message=send_test)
+
+    result = await web_admin.server.runtime_test_send(
+        {"target": " 123 ", "text": "  hi  "}
+    )
+
+    send_test.assert_awaited_once_with("123", text="hi")
+    assert result["target"] == "aiocqhttp:GroupMessage:123"
+    operation = web_admin.server._runtime_operation_snapshots()[0]
+    assert operation["label"] == "发送测试消息"
+    assert operation["status"] == "success"
+    assert "aiocqhttp:GroupMessage:123" in operation["message"]
+
+    with pytest.raises(web_admin.module.WebAdminError):
+        await web_admin.server.runtime_test_send({})
+
+    send_test.side_effect = RuntimeError("send failed")
+    with pytest.raises(RuntimeError, match="send failed"):
+        await web_admin.server.runtime_test_send({"target": "123"})
+    failed_operation = web_admin.server._runtime_operation_snapshots()[0]
+    assert failed_operation["status"] == "failed"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/runtime/reset-circuit",
+        "/api/runtime/retry-queue",
+        "/api/runtime/remove-queue-item",
+        "/api/runtime/dry-run",
+        "/api/runtime/test-send",
+    ],
+)
+def test_followup_runtime_routes_require_auth(web_admin, path):
+    response = web_admin.server.app.test_client().post(path, json={})
+
+    assert response.status_code == 401
+
+
+def test_followup_runtime_routes_work_through_flask(web_admin):
+    web_admin.plugin.forwarder = SimpleNamespace(
+        qq_sender=SimpleNamespace(reset_target_circuit=MagicMock(return_value=1)),
+        retry_pending_items=MagicMock(return_value=1),
+        remove_pending_item=MagicMock(return_value=True),
+        dry_run_channel=AsyncMock(
+            return_value={
+                "channel": "demo",
+                "effective_targets": {"qq": [], "telegram": ""},
+                "album_merge": True,
+                "visual_filters_note": "",
+                "summary": {
+                    "total": 0,
+                    "would_forward": 0,
+                    "would_filter": 0,
+                    "monitored_hits": 0,
+                },
+                "items": [],
+            }
+        ),
+        send_test_message=AsyncMock(
+            return_value={
+                "target": "aiocqhttp:GroupMessage:1",
+                "message_ids": ["1"],
+                "text": "hi",
+            }
+        ),
+    )
+    client = web_admin.server.app.test_client()
+    headers = {"X-Admin-Token": "secret-token"}
+    requests = [
+        ("/api/runtime/reset-circuit", {"target": "all"}),
+        ("/api/runtime/retry-queue", {"channel": "demo", "msg_id": 1}),
+        ("/api/runtime/remove-queue-item", {"channel": "demo", "msg_id": 1}),
+        ("/api/runtime/dry-run", {"channel": "demo", "limit": 5}),
+        ("/api/runtime/test-send", {"target": "aiocqhttp:GroupMessage:1"}),
+    ]
+
+    for path, payload in requests:
+        response = client.post(path, headers=headers, json=payload)
+        body = response.get_json()
+        assert response.status_code == 200, (path, body)
+        assert body["ok"] is True
+        assert body["data"]
+
+    bad = client.post(
+        "/api/runtime/remove-queue-item", headers=headers, json={"channel": "demo"}
+    )
+    assert bad.status_code == 400
+    assert bad.get_json()["ok"] is False
+
+
+def test_main_registers_followup_dashboard_and_command_routes():
+    main_text = (Path(__file__).resolve().parents[1] / "main.py").read_text(
+        encoding="utf-8"
+    )
+
+    for route in (
+        "runtime/reset-circuit",
+        "runtime/retry-queue",
+        "runtime/remove-queue-item",
+        "runtime/dry-run",
+        "runtime/test-send",
+    ):
+        assert f'"{route}"' in main_text
+    for handler in (
+        "dashboard_runtime_reset_circuit",
+        "dashboard_runtime_retry_queue",
+        "dashboard_runtime_remove_queue_item",
+        "dashboard_runtime_dry_run",
+        "dashboard_runtime_test_send",
+    ):
+        assert f"async def {handler}" in main_text
+        assert f"self.{handler}" in main_text
+    for command in ("resetcircuit", "retry", "dryrun"):
+        assert f'@tg.command("{command}")' in main_text
+
+
 def test_static_assets_serving(web_admin):
     client = web_admin.server.app.test_client()
 

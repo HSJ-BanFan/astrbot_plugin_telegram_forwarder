@@ -175,6 +175,78 @@
                   </div>
                 </div>
                 <div class="queue-list" id="queueList"></div>
+                <div class="queue-detail-head">
+                  <span>重试 / 失败明细</span>
+                  <button class="btn btn-soft btn-small" id="retryAllQueueBtn" type="button">立即重试失败项</button>
+                </div>
+                <div class="queue-detail-list" id="queueDetailList"></div>
+              </div>
+            </div>
+
+            <div class="panel overview-health-panel">
+              <div class="panel-head">
+                <div>
+                  <h2>健康与熔断</h2>
+                  <p>查看频道抓取健康状态与 QQ 目标熔断冷却，可单独或全部重置。</p>
+                </div>
+              </div>
+              <div class="health-grid">
+                <div class="health-block">
+                  <div class="health-block-head">
+                    <strong>频道健康</strong>
+                  </div>
+                  <div class="health-list" id="channelHealthList"></div>
+                </div>
+                <div class="health-block">
+                  <div class="health-block-head">
+                    <strong>QQ 目标熔断</strong>
+                    <button class="btn btn-soft btn-small" id="resetAllCircuitsBtn" type="button">全部重置</button>
+                  </div>
+                  <div class="health-list" id="circuitList"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel overview-diagnostics-panel">
+              <div class="panel-head">
+                <div>
+                  <h2>链路诊断（Dry-Run &amp; 测试发送）</h2>
+                  <p>只读试跑频道过滤/合并规则，或向指定 QQ 目标发送一条测试消息。</p>
+                </div>
+              </div>
+              <div class="diagnostics-grid">
+                <div class="diagnostic-card">
+                  <h3>规则试跑预览</h3>
+                  <div class="diagnostic-form">
+                    <label class="field">频道
+                      <input id="dryRunChannelInput" type="text" list="dryRunChannelOptions" placeholder="@channel 或频道 ID" autocomplete="off" />
+                      <datalist id="dryRunChannelOptions"></datalist>
+                    </label>
+                    <label class="field">条数
+                      <input id="dryRunLimitInput" type="number" min="1" max="20" value="10" />
+                    </label>
+                    <button class="btn btn-soft" id="runDryRunBtn" type="button">规则试跑预览</button>
+                  </div>
+                  <div class="diagnostic-result" id="dryRunResult">
+                    <div class="diagnostic-empty">输入频道后点击「规则试跑预览」，不会发送或修改队列。</div>
+                  </div>
+                </div>
+                <div class="diagnostic-card">
+                  <h3>测试消息</h3>
+                  <div class="diagnostic-form">
+                    <label class="field">QQ 目标
+                      <input id="testSendTargetInput" type="text" list="testSendTargetOptions" placeholder="群号或 平台:GroupMessage:123456" autocomplete="off" />
+                      <datalist id="testSendTargetOptions"></datalist>
+                    </label>
+                    <label class="field">自定义文本（可选）
+                      <input id="testSendTextInput" type="text" maxlength="200" placeholder="✅ Telegram Forwarder 测试消息：QQ 发送链路正常。" />
+                    </label>
+                    <button class="btn btn-primary" id="runTestSendBtn" type="button">发送测试消息</button>
+                  </div>
+                  <div class="diagnostic-result" id="testSendResult">
+                    <div class="diagnostic-empty">发送前会二次确认，请避免误发生产 QQ 群。</div>
+                  </div>
+                </div>
               </div>
             </div>
 

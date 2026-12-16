@@ -41,6 +41,12 @@ function bindRuntimeButton(button, handler) {
   button.addEventListener("click", handler);
 }
 
+function bindEventOnce(element, eventName, key, handler) {
+  if (!element || element.dataset[key] === "true") return;
+  element.dataset[key] = "true";
+  element.addEventListener(eventName, handler);
+}
+
 /* 数字滚动：数值变化时从旧值滚到新值，让指标卡"看得见变化" */
 function animateMetricNumber(el, value) {
   const next = Number(value) || 0;
@@ -205,6 +211,306 @@ function updateQueueList(container, entries) {
   });
 }
 
+function renderChannelHealth(health) {
+  if (!els.channelHealthList) return;
+  const entries = Object.entries(health || {});
+  if (!entries.length) {
+    els.channelHealthList.innerHTML = '<div class="diagnostic-empty">暂无频道健康记录</div>';
+    return;
+  }
+  els.channelHealthList.innerHTML = entries
+    .map(([channel, rawInfo]) => {
+      const info = rawInfo && typeof rawInfo === "object" ? rawInfo : {};
+      const status = String(info.status || "idle");
+      const remaining = Math.max(0, Math.ceil(Number(info.flood_wait_remaining_sec) || 0));
+      let label = "空闲";
+      let tone = "neutral";
+      if (status === "ok") {
+        label = "正常";
+        tone = "success";
+      } else if (status === "flood_wait") {
+        label = `限流冷却 ${remaining}s`;
+        tone = "warning";
+      } else if (status === "error") {
+        label = "异常";
+        tone = "danger";
+      }
+      const errorText = String(info.last_error || "").trim().slice(0, 120);
+      return `
+        <div class="health-item" data-health-channel="${escapeHtml(channel)}">
+          <div class="health-item-main">
+            <strong>${escapeHtml(channel)}</strong>
+            <span class="status-pill ${tone}">${escapeHtml(label)}</span>
+          </div>
+          ${errorText ? `<small class="health-error">${escapeHtml(errorText)}</small>` : ""}
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function renderCircuitList(circuits) {
+  if (!els.circuitList) return;
+  const entries = Object.entries(circuits || {});
+  if (!entries.length) {
+    els.circuitList.innerHTML = '<div class="diagnostic-empty">暂无开启或近期失败的 QQ 目标熔断</div>';
+    return;
+  }
+  els.circuitList.innerHTML = entries
+    .map(([target, rawInfo]) => {
+      const info = rawInfo && typeof rawInfo === "object" ? rawInfo : {};
+      const isOpen = Boolean(info.is_open);
+      const failures = Number(info.consecutive_failures) || 0;
+      const remaining = Math.max(0, Math.ceil(Number(info.remaining_sec) || 0));
+      const label = isOpen ? `熔断中 ${remaining}s` : "近期失败";
+      return `
+        <div class="circuit-item" data-circuit-item="${escapeHtml(target)}">
+          <div class="health-item-main">
+            <strong>${escapeHtml(target)}</strong>
+            <span class="status-pill ${isOpen ? "danger" : "warning"}">${escapeHtml(label)}</span>
+          </div>
+          <small class="health-error">连续失败 ${failures} 次${isOpen ? ` · 剩余 ${remaining}s` : ""}</small>
+          <button class="btn btn-soft btn-small" type="button" data-reset-circuit="${escapeHtml(target)}">重置</button>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function renderQueueDetail(queue) {
+  if (!els.queueDetailList) return;
+  const items = Array.isArray(queue?.items) ? queue.items : [];
+  const retryingItems = items.filter(
+    (item) =>
+      Number(item?.retry_count) > 0 ||
+      Number(item?.retry_in_sec) > 0 ||
+      Boolean(item?.last_error_type)
+  );
+  const displayItems = (retryingItems.length ? retryingItems : items).slice(0, 8);
+  if (!displayItems.length) {
+    els.queueDetailList.innerHTML = '<div class="diagnostic-empty">暂无待发送或重试中的队列项</div>';
+    return;
+  }
+  els.queueDetailList.innerHTML = displayItems
+    .map((item) => {
+      const channel = String(item?.channel || "");
+      const msgId = String(item?.id ?? "");
+      const retryCount = Number(item?.retry_count) || 0;
+      const retryIn = Math.max(0, Math.ceil(Number(item?.retry_in_sec) || 0));
+      const errorType = String(item?.last_error_type || "").trim();
+      const isRetrying = retryCount > 0 || retryIn > 0 || Boolean(errorType);
+      const detailParts = [];
+      if (errorType) detailParts.push(`原因: ${errorType}`);
+      if (retryIn > 0) detailParts.push(`等待 ${retryIn}s`);
+      if (!detailParts.length) detailParts.push("待发送");
+      return `
+        <div class="queue-detail-item ${isRetrying ? "is-retrying" : ""}">
+          <div class="health-item-main">
+            <strong>${escapeHtml(channel)} #${escapeHtml(msgId)}</strong>
+            <span class="status-pill ${isRetrying ? "warning" : "success"}">${isRetrying ? `重试 ${retryCount} 次` : "待发送"}</span>
+          </div>
+          <small class="health-error">${escapeHtml(detailParts.join(" · "))}</small>
+          <div class="queue-detail-actions">
+            <button class="btn btn-soft btn-small" type="button" data-retry-queue="${escapeHtml(channel)}" data-retry-id="${escapeHtml(msgId)}">重试</button>
+            <button class="btn btn-soft btn-small danger" type="button" data-remove-queue="${escapeHtml(channel)}" data-remove-id="${escapeHtml(msgId)}">移除</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function syncDiagnosticOptions() {
+  const config = store.state.config || {};
+  const channelNames = [];
+  const addChannel = (value) => {
+    const text = String(value ?? "").trim();
+    if (text && !channelNames.includes(text)) channelNames.push(text);
+  };
+  for (const channel of config.source_channels || []) {
+    addChannel(channel?.channel_username);
+  }
+  for (const tgChannel of store.state.tgChannels || []) {
+    addChannel(tgChannel?.username ?? tgChannel?.channel_username);
+  }
+  if (els.dryRunChannelOptions) {
+    els.dryRunChannelOptions.innerHTML = channelNames
+      .map((name) => `<option value="${escapeHtml(name)}"></option>`)
+      .join("");
+  }
+
+  const targetLabels = new Map();
+  const addTarget = (value, label = "") => {
+    const text = String(value ?? "").trim();
+    if (!text || targetLabels.has(text)) return;
+    targetLabels.set(text, String(label || "").trim());
+  };
+  const rootTargets = config.target_qq_session;
+  if (Array.isArray(rootTargets)) {
+    rootTargets.forEach((target) => addTarget(target));
+  } else if (typeof rootTargets === "string") {
+    rootTargets.split(",").forEach((target) => addTarget(target));
+  }
+  for (const channel of config.source_channels || []) {
+    const channelTargets = channel?.target_qq_sessions;
+    if (Array.isArray(channelTargets)) {
+      channelTargets.forEach((target) => addTarget(target));
+    }
+  }
+  for (const group of store.state.qqGroups || []) {
+    addTarget(group?.group_id, group?.group_name || "");
+  }
+  if (els.testSendTargetOptions) {
+    els.testSendTargetOptions.innerHTML = Array.from(targetLabels.entries())
+      .map(([value, label]) => `<option value="${escapeHtml(value)}">${escapeHtml(label)}</option>`)
+      .join("");
+  }
+}
+
+function renderDryRunResult(result) {
+  if (!els.dryRunResult) return;
+  const summary = result?.summary || {};
+  const targets = result?.effective_targets || {};
+  const qqTargets = Array.isArray(targets.qq) ? targets.qq.map(String) : [];
+  const items = Array.isArray(result?.items) ? result.items : [];
+  const metaParts = [
+    `QQ：${qqTargets.length ? qqTargets.join("、") : "未设置"}`,
+    `Telegram：${String(targets.telegram || "").trim() || "未设置"}`,
+    `相册合并：${result?.album_merge ? "开启" : "关闭"}`,
+  ];
+  const note = String(result?.visual_filters_note || "").trim();
+  const itemsHtml = items.length
+    ? items
+        .map((item) => {
+          const filtered = item?.decision === "filtered";
+          const reason = String(item?.reason || "规则命中");
+          const badge = filtered ? `🚫 过滤 (${reason})` : "✅ 转发";
+          const preview = String(item?.text_preview || "").trim();
+          return `
+            <div class="dryrun-item ${filtered ? "is-filtered" : ""}">
+              <div class="health-item-main">
+                <strong>${escapeHtml(badge)} #${escapeHtml(String(item?.id ?? ""))} [${escapeHtml(String(item?.type || "文字"))}]</strong>
+                ${item?.monitored ? '<span class="status-pill warning">⚡ 监听命中</span>' : ""}
+              </div>
+              ${preview ? `<small>${escapeHtml(preview)}</small>` : ""}
+            </div>
+          `;
+        })
+        .join("")
+    : '<div class="diagnostic-empty">没有可预览的消息</div>';
+  els.dryRunResult.innerHTML = `
+    <div class="dryrun-summary">
+      <span class="status-pill info">共 ${Number(summary.total) || 0} 条</span>
+      <span class="status-pill success">✅ 转发 ${Number(summary.would_forward) || 0}</span>
+      <span class="status-pill warning">🚫 过滤 ${Number(summary.would_filter) || 0}</span>
+      <span class="status-pill neutral">⚡ 监听命中 ${Number(summary.monitored_hits) || 0}</span>
+    </div>
+    <div class="dryrun-meta">${escapeHtml(metaParts.join(" · "))}</div>
+    ${note ? `<div class="dryrun-note">${escapeHtml(note)}</div>` : ""}
+    <div class="dryrun-items">${itemsHtml}</div>
+  `;
+}
+
+async function handleResetCircuit(target, button) {
+  const label = target === "all" ? "全部 QQ 目标" : target;
+  const run = () => apiRequest("/api/runtime/reset-circuit", "POST", { target });
+  if (button) {
+    await runButtonAction(button, run, `已重置 ${label} 熔断。`, {
+      refresh: "status",
+      loadingText: "重置中",
+    });
+  } else {
+    await withAction(run, `已重置 ${label} 熔断。`, { refresh: "status" });
+  }
+}
+
+async function retryQueueItems(channel, msgId, button) {
+  const payload = { send_now: true };
+  if (channel) payload.channel = channel;
+  if (msgId !== null && msgId !== undefined && msgId !== "") {
+    payload.msg_id = Number(msgId);
+  }
+  const run = () => apiRequest("/api/runtime/retry-queue", "POST", payload);
+  if (button) {
+    await runButtonAction(button, run, "已重置重试退避并触发发送。", {
+      refresh: "status",
+      loadingText: "重试中",
+    });
+  } else {
+    await withAction(run, "已重置重试退避并触发发送。", { refresh: "status" });
+  }
+}
+
+async function runDryRunPreview() {
+  const channel = String(els.dryRunChannelInput?.value || "").trim();
+  if (!channel) {
+    showToast("请填写要试跑的频道名。");
+    return;
+  }
+  let limit = Number.parseInt(String(els.dryRunLimitInput?.value ?? "10"), 10);
+  if (!Number.isFinite(limit)) limit = 10;
+  limit = Math.max(1, Math.min(20, limit));
+  if (els.dryRunLimitInput) els.dryRunLimitInput.value = String(limit);
+  const button = els.runDryRunBtn;
+  const originalText = button?.textContent || "";
+  if (button) {
+    button.disabled = true;
+    button.textContent = "试跑中";
+  }
+  try {
+    const result = await apiRequest("/api/runtime/dry-run", "POST", { channel, limit });
+    renderDryRunResult(result);
+  } catch (error) {
+    const message = error?.message || "规则试跑失败。";
+    if (els.dryRunResult) {
+      els.dryRunResult.innerHTML = `<div class="diagnostic-error">${escapeHtml(message)}</div>`;
+    }
+    showToast(message);
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = originalText;
+    }
+  }
+}
+
+async function runTestSend() {
+  const target = String(els.testSendTargetInput?.value || "").trim();
+  if (!target) {
+    showToast("请填写或选择 QQ 目标。");
+    return;
+  }
+  if (!window.confirm(`确认向 QQ 目标 ${target} 发送测试消息？`)) return;
+  const text = String(els.testSendTextInput?.value || "").trim();
+  const button = els.runTestSendBtn;
+  const originalText = button?.textContent || "";
+  if (button) {
+    button.disabled = true;
+    button.textContent = "发送中";
+  }
+  try {
+    const result = await apiRequest("/api/runtime/test-send", "POST", { target, text });
+    const resolved = String(result?.target || target);
+    const messageIds = Array.isArray(result?.message_ids) ? result.message_ids : [];
+    if (els.testSendResult) {
+      els.testSendResult.innerHTML = `<div class="diagnostic-success">✅ 已发送至 ${escapeHtml(resolved)}（消息 ID 数 ${messageIds.length}）</div>`;
+    }
+    showToast("测试消息已发送。");
+    loadStatusOnly().catch(() => {});
+  } catch (error) {
+    const message = error?.message || "测试消息发送失败。";
+    if (els.testSendResult) {
+      els.testSendResult.innerHTML = `<div class="diagnostic-error">${escapeHtml(message)}</div>`;
+    }
+    showToast(message);
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = originalText;
+    }
+  }
+}
+
 export function renderStatus() {
   const status = store.state.status || {};
   const telegram = status.telegram || {};
@@ -281,6 +587,10 @@ export function renderStatus() {
     const entries = Object.entries(queue.by_channel || {});
     updateQueueList(els.queueList, entries);
   }
+  renderChannelHealth(status.channels?.health || {});
+  renderCircuitList(status.qq_circuits || {});
+  renderQueueDetail(queue);
+  syncDiagnosticOptions();
 
   if (motionEnabled()) {
     const dots = document.querySelectorAll(".metric-card .status-dot.success, .metric-card .status-dot.warning");
@@ -330,6 +640,47 @@ export function initOverview() {
       () => apiRequest("/api/runtime/clear-queue", "POST", { target: "all" }),
       "队列已清空。",
       { refresh: "status", loadingText: "清空中" }
+    );
+  });
+  bindRuntimeButton(els.resetAllCircuitsBtn, () =>
+    handleResetCircuit("all", els.resetAllCircuitsBtn)
+  );
+  bindRuntimeButton(els.retryAllQueueBtn, () =>
+    retryQueueItems("", null, els.retryAllQueueBtn)
+  );
+  bindRuntimeButton(els.runDryRunBtn, () => runDryRunPreview());
+  bindRuntimeButton(els.runTestSendBtn, () => runTestSend());
+
+  bindEventOnce(els.circuitList, "click", "overviewBound", (event) => {
+    const button = event.target.closest("[data-reset-circuit]");
+    if (!button) return;
+    const target = button.dataset.resetCircuit || "";
+    if (!target) return;
+    handleResetCircuit(target, button);
+  });
+  bindEventOnce(els.queueDetailList, "click", "overviewBound", (event) => {
+    const retryButton = event.target.closest("[data-retry-queue]");
+    if (retryButton) {
+      const channel = retryButton.dataset.retryQueue || "";
+      const msgId = retryButton.dataset.retryId || "";
+      retryQueueItems(channel, msgId, retryButton);
+      return;
+    }
+    const removeButton = event.target.closest("[data-remove-queue]");
+    if (!removeButton) return;
+    const channel = removeButton.dataset.removeQueue || "";
+    const msgId = removeButton.dataset.removeId || "";
+    if (!channel || !msgId) return;
+    if (!window.confirm(`确认从队列移除 ${channel} #${msgId}？`)) return;
+    runButtonAction(
+      removeButton,
+      () =>
+        apiRequest("/api/runtime/remove-queue-item", "POST", {
+          channel,
+          msg_id: Number(msgId),
+        }),
+      "已移除待发送消息。",
+      { refresh: "status", loadingText: "移除中" }
     );
   });
 

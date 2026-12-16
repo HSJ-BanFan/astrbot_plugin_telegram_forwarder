@@ -1,4 +1,5 @@
 import asyncio
+import math
 import random
 from collections import Counter
 from datetime import datetime
@@ -36,6 +37,18 @@ class PluginCommands:
         self.scheduler = scheduler
         self._paused = False  # 全局暂停标志
         self.temp_data = {}
+
+    @staticmethod
+    def _parse_concurrency_value(
+        value_str: str, minimum: int, maximum: int
+    ) -> int:
+        try:
+            value = int(str(value_str).strip())
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"需要 {minimum}~{maximum} 的整数") from exc
+        if value < minimum or value > maximum:
+            raise ValueError(f"必须在 {minimum}~{maximum} 之间")
+        return value
 
     def _find_channel_cfg(self, channel_name: str) -> dict | None:
         """根据频道名（忽略大小写）查找对应的配置项，并返回原始配置"""
@@ -541,11 +554,72 @@ class PluginCommands:
         if total == 0:
             lines.append("• 待发送队列：空")
         else:
-            lines.append(f"• 待发送队列：{total} 条")
+            retrying_count = sum(
+                1
+                for item in all_pending
+                if int(item.get("retry_count", 0) or 0) > 0
+            )
+            retry_suffix = (
+                f"（其中重试中 {retrying_count} 条）" if retrying_count else ""
+            )
+            lines.append(f"• 待发送队列：{total} 条{retry_suffix}")
             cnt = Counter(item["channel"] for item in all_pending)
             for ch, n in sorted(cnt.items(), key=lambda x: x[1], reverse=True):
                 display = ch if is_numeric_channel_id(ch) else f"@{ch.lstrip('@')}"
                 lines.append(f"  - {display}: {n} 条")
+
+        get_health = getattr(self.forwarder, "get_channel_health_snapshot", None)
+        channel_health = {}
+        if callable(get_health):
+            try:
+                channel_health = get_health() or {}
+            except Exception:
+                channel_health = {}
+        unhealthy_lines = []
+        for ch, info in channel_health.items():
+            if not isinstance(info, dict):
+                continue
+            status = info.get("status")
+            if status not in ("error", "flood_wait"):
+                continue
+            display = ch if is_numeric_channel_id(ch) else f"@{str(ch).lstrip('@')}"
+            if status == "flood_wait":
+                remaining = int(
+                    math.ceil(float(info.get("flood_wait_remaining_sec", 0) or 0))
+                )
+                unhealthy_lines.append(
+                    f"  - {display}: FloodWait 冷却中，剩余 {remaining}s"
+                )
+            else:
+                error_text = str(info.get("last_error") or "抓取异常")[:120]
+                unhealthy_lines.append(f"  - {display}: 异常（{error_text}）")
+        if unhealthy_lines:
+            lines.append("• 频道健康告警：")
+            lines.extend(unhealthy_lines)
+
+        qq_sender = getattr(self.forwarder, "qq_sender", None)
+        get_circuits = getattr(qq_sender, "get_target_circuit_snapshot", None)
+        circuits = {}
+        if callable(get_circuits):
+            try:
+                circuits = get_circuits() or {}
+            except Exception:
+                circuits = {}
+        open_circuits = [
+            (target, info)
+            for target, info in circuits.items()
+            if isinstance(info, dict) and info.get("is_open")
+        ]
+        if open_circuits:
+            lines.append("• QQ 目标熔断：")
+            for target, info in open_circuits:
+                remaining = int(
+                    math.ceil(float(info.get("remaining_sec", 0) or 0))
+                )
+                lines.append(
+                    f"  - {target}: 剩余 {remaining}s"
+                    f"（连续失败 {int(info.get('consecutive_failures', 0) or 0)} 次）"
+                )
 
         yield event.plain_result("\n".join(lines))
 
@@ -605,6 +679,33 @@ class PluginCommands:
             display = ch if is_numeric_channel_id(ch) else f"@{ch.lstrip('@')}"
             lines.append(f"  • {display}: {n} 条")
 
+        retrying_items = [
+            item
+            for item in all_pending
+            if int(item.get("retry_count", 0) or 0) > 0
+        ]
+        if retrying_items:
+            retrying_items.sort(
+                key=lambda item: (
+                    -int(item.get("retry_count", 0) or 0),
+                    -float(item.get("time", 0) or 0),
+                )
+            )
+            lines.append("")
+            lines.append(
+                f"🔁 重试中/失败项（前 {min(5, len(retrying_items))} 条）："
+            )
+            for item in retrying_items[:5]:
+                ch = item.get("channel", "")
+                display = (
+                    ch if is_numeric_channel_id(ch) else f"@{str(ch).lstrip('@')}"
+                )
+                reason = item.get("last_error_type") or "unknown"
+                lines.append(
+                    f"  • {display} #{item.get('id')} | "
+                    f"重试 {int(item.get('retry_count', 0) or 0)} 次 | 原因: {reason}"
+                )
+
         yield event.plain_result("\n".join(lines))
 
     async def clear_queue(self, event: AstrMessageEvent, target: str | None = None):
@@ -658,6 +759,150 @@ class PluginCommands:
             if result.get("fast_forward_failed"):
                 message += "\n该频道最新消息同步失败，后续可能仍会拉取旧积压。"
             yield event.plain_result(message)
+
+    async def reset_circuit(self, event: AstrMessageEvent, target: str | None = None):
+        """重置 QQ 目标熔断：/tg resetcircuit [target|all]"""
+        qq_sender = getattr(self.forwarder, "qq_sender", None)
+        reset_fn = getattr(qq_sender, "reset_target_circuit", None)
+        if not callable(reset_fn):
+            yield event.plain_result("❌ QQ 发送器未初始化，无法重置熔断。")
+            return
+        raw_target = str(target or "").strip()
+        if not raw_target or raw_target.lower() == "all":
+            cleared = int(reset_fn(None) or 0)
+            yield event.plain_result(
+                f"✅ 已重置全部 QQ 目标熔断（清除 {cleared} 个）。"
+            )
+            return
+        cleared = int(reset_fn(raw_target) or 0)
+        yield event.plain_result(
+            f"✅ 已重置 QQ 目标 {raw_target} 的熔断状态（清除 {cleared} 个）。"
+        )
+
+    async def retry_pending(self, event: AstrMessageEvent, args: str | None = None):
+        """重置待发送消息的重试退避：/tg retry [channel] [msg_id]"""
+        tokens = (args or "").strip().split()
+        channel: str | None = None
+        msg_id: int | None = None
+        if tokens:
+            first = tokens[0]
+            if first.lower() != "all":
+                channel = normalize_telegram_channel_name(first) or first
+            if len(tokens) > 1:
+                try:
+                    msg_id = int(tokens[1])
+                except ValueError:
+                    yield event.plain_result(
+                        f"❌ 消息 ID 必须是正整数：{tokens[1]}"
+                    )
+                    return
+                if msg_id <= 0:
+                    yield event.plain_result("❌ 消息 ID 必须是正整数。")
+                    return
+
+        retry_fn = getattr(self.forwarder, "retry_pending_items", None)
+        if not callable(retry_fn):
+            yield event.plain_result("❌ 当前运行时不支持重置重试退避。")
+            return
+        try:
+            updated = int(retry_fn(channel, msg_id) or 0)
+        except Exception as exc:
+            yield event.plain_result(f"❌ 重置重试退避失败：{exc}")
+            return
+
+        scope = "全部频道" if channel is None else channel
+        if msg_id is not None:
+            scope += f" #{msg_id}"
+        if updated:
+            yield event.plain_result(
+                f"✅ 已重置 {scope} 的重试退避，共更新 {updated} 条消息。"
+            )
+        else:
+            yield event.plain_result(
+                f"ℹ️ 未找到需要重置重试退避的消息（{scope}）。"
+            )
+
+    async def dry_run(self, event: AstrMessageEvent, args: str | None = None):
+        """只读试跑频道规则：/tg dryrun <频道> [数量]"""
+        tokens = (args or "").strip().split()
+        if not tokens:
+            yield event.plain_result("❌ 用法：/tg dryrun <频道名> [条数]")
+            return
+        channel_name = tokens[0]
+        limit = 10
+        if len(tokens) > 1:
+            try:
+                limit = int(tokens[1])
+            except ValueError:
+                yield event.plain_result(
+                    f"❌ 条数必须是 1~20 的整数：{tokens[1]}"
+                )
+                return
+
+        dry_run_fn = getattr(self.forwarder, "dry_run_channel", None)
+        if not callable(dry_run_fn):
+            yield event.plain_result("❌ 当前运行时不支持规则试跑预览。")
+            return
+        try:
+            result = await dry_run_fn(channel_name, limit=limit)
+        except Exception as exc:
+            yield event.plain_result(f"❌ 规则试跑失败：{exc}")
+            return
+        if not isinstance(result, dict):
+            yield event.plain_result("❌ 规则试跑返回格式异常。")
+            return
+
+        channel = result.get("channel") or normalize_telegram_channel_name(
+            channel_name
+        )
+        targets = result.get("effective_targets") or {}
+        qq_targets = targets.get("qq") or []
+        tg_target = str(targets.get("telegram") or "").strip() or "未设置"
+        summary = result.get("summary") or {}
+        qq_target_text = (
+            "、".join(str(target) for target in qq_targets)
+            if qq_targets
+            else "未设置"
+        )
+        lines = [
+            f"🧪 规则试跑预览：{channel}",
+            "─────────────",
+            f"• QQ 目标：{qq_target_text}",
+            f"• Telegram 目标：{tg_target}",
+            f"• QQ 相册合并：{'开启' if result.get('album_merge') else '关闭'}",
+            f"• 统计：共 {summary.get('total', 0)} 条｜可转发 {summary.get('would_forward', 0)} 条｜"
+            f"过滤 {summary.get('would_filter', 0)} 条｜监听命中 {summary.get('monitored_hits', 0)} 条",
+        ]
+        note = str(result.get("visual_filters_note") or "").strip()
+        if note:
+            lines.append(f"• 提示：{note}")
+
+        items = result.get("items") or []
+        if not items:
+            lines.append("（没有可预览的消息）")
+        else:
+            lines.append("")
+            lines.append("逐条结果：")
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                decision = item.get("decision")
+                reason = str(item.get("reason") or "").strip()
+                msg_type = item.get("type") or "文字"
+                preview = str(item.get("text_preview") or "").strip()
+                preview_suffix = f"：{preview}" if preview else ""
+                monitor_suffix = " ⚡ 监听命中" if item.get("monitored") else ""
+                if decision == "filtered":
+                    lines.append(
+                        f"  🚫 过滤 ({reason or '规则命中'}) #{item.get('id')} "
+                        f"[{msg_type}]{preview_suffix}{monitor_suffix}"
+                    )
+                else:
+                    lines.append(
+                        f"  ✅ 转发 #{item.get('id')} [{msg_type}]"
+                        f"{preview_suffix}{monitor_suffix}"
+                    )
+        yield event.plain_result("\n".join(lines))
 
     def mask_sensitive(self, value, field_name: str, mask_ratio: float = 0.5) -> str:
         """
@@ -879,6 +1124,9 @@ class PluginCommands:
                     f"• {'AI API Key':<12} : {'已设置' if cfg.get('ai_filter_api_key') else '未设置'}",
                     f"• {'AI 模型':<12} : {cfg.get('ai_filter_model') or '<未设置>'}",
                     f"• {'本地二维码过滤':<12} : {'开启' if cfg.get('qr_filter_enabled') else '关闭'}",
+                    f"• {'channel_fetch_concurrency':<26} : {cfg.get('channel_fetch_concurrency', 4)}（1~16）",
+                    f"• {'media_download_concurrency':<26} : {cfg.get('media_download_concurrency', 3)}（1~8）",
+                    f"• {'qq_target_send_concurrency':<26} : {cfg.get('qq_target_send_concurrency', 3)}（1~8）",
                 ]
             )
 
@@ -1005,6 +1253,18 @@ class PluginCommands:
                 ("monitor_keywords", "全局监听关键词（命中任一立即触发）"),
                 ("monitor_regex", "全局监听正则（命中立即触发）"),
                 ("curfew_time", "宵禁时间段（格式 23:00-07:00，支持跨天，留空禁用）"),
+                (
+                    "channel_fetch_concurrency",
+                    "多频道并发抓取上限（1~16，默认4）",
+                ),
+                (
+                    "media_download_concurrency",
+                    "单批次并发媒体下载上限（1~8，默认3）",
+                ),
+                (
+                    "qq_target_send_concurrency",
+                    "多 QQ 目标并发发送上限（1~8，默认3）",
+                ),
             ]
 
         else:
@@ -1100,6 +1360,9 @@ class PluginCommands:
                 "monitor_keywords": "关键词1,关键词2",
                 "monitor_regex": "正则表达式",
                 "curfew_time": "时间段，例如 23:00-07:00 或留空",
+                "channel_fetch_concurrency": "整数 1~16（默认 4）",
+                "media_download_concurrency": "整数 1~8（默认 3）",
+                "qq_target_send_concurrency": "整数 1~8（默认 3）",
             }
         else:
             mapping = {
@@ -1493,6 +1756,15 @@ class PluginCommands:
             ),
             "batch_size_limit": int,
             "retention_period": int,
+            "channel_fetch_concurrency": lambda v: self._parse_concurrency_value(
+                v, 1, 16
+            ),
+            "media_download_concurrency": lambda v: self._parse_concurrency_value(
+                v, 1, 8
+            ),
+            "qq_target_send_concurrency": lambda v: self._parse_concurrency_value(
+                v, 1, 8
+            ),
             "max_file_size": float,
             "apk_fallback_mode": str,
             "apk_direct_link_base_url": str,
@@ -1552,6 +1824,16 @@ class PluginCommands:
             yield event.plain_result(
                 f"❌ 不支持的字段：{field}\n\n"
                 f"当前目标（{target}）支持的字段如下：\n\n{help_text}"
+            )
+            return
+
+        if not is_global and field in {
+            "channel_fetch_concurrency",
+            "media_download_concurrency",
+            "qq_target_send_concurrency",
+        }:
+            yield event.plain_result(
+                f"❌ 字段 '{field}' 仅支持通过 /tg set global {field} <值> 设置。"
             )
             return
 
@@ -1711,6 +1993,9 @@ class PluginCommands:
             "/tg resume           恢复抓取与发送\n"
             "/tg queue            查看待发送队列\n"
             "/tg clearqueue [频道|all]  清空队列\n"
+            "/tg resetcircuit [target|all] 重置 QQ 目标熔断\n"
+            "/tg retry [频道] [消息ID]  重置失败消息的重试退避\n"
+            "/tg dryrun <频道> [条数]   只读试跑过滤/合并规则\n"
             "/tg get [global|频道] 查看配置\n"
             "/tg set <目标> <字段> <值>  修改配置\n"
             "/tg debug [on|off|status]  QQ 诊断日志开关\n"
