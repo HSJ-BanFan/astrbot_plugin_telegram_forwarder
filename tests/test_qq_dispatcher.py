@@ -283,6 +283,241 @@ class TestDispatchSimplePath:
         send_batch.assert_awaited_once()
 
 
+class TestDispatchConcurrency:
+    @staticmethod
+    def _fast_sleep(real_sleep):
+        async def _sleep(delay, *args, **kwargs):
+            if delay >= 0.1:
+                return None
+            return await real_sleep(delay, *args, **kwargs)
+
+        return _sleep
+
+    @pytest.mark.asyncio
+    async def test_dispatch_runs_targets_concurrently_bounded_by_config(
+        self, monkeypatch
+    ):
+        real_sleep = asyncio.sleep
+        monkeypatch.setattr(asyncio, "sleep", self._fast_sleep(real_sleep))
+        m = load_dispatcher_module()
+        targets = ["g1", "g2", "g3", "g4"]
+        release = asyncio.Event()
+        two_started = asyncio.Event()
+        active = 0
+        max_active = 0
+        started = []
+
+        async def send_batch(*, target_session, **_kwargs):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            started.append(target_session)
+            if active >= 2:
+                two_started.set()
+            await release.wait()
+            active -= 1
+
+        successes = {0: set()}
+        task = asyncio.create_task(
+            m.dispatch_processed_batches_to_targets(
+                context_target_sessions=targets,
+                real_batch_count=1,
+                processed_batches=[_batch()],
+                target_successes=successes,
+                target_failures={},
+                deferred_batch_indexes=set(),
+                use_big_merge=False,
+                is_mixed_big_merge=False,
+                forward_cfg={"qq_target_send_concurrency": 2},
+                self_id=123,
+                node_name="bot",
+                get_lock=lambda _session: asyncio.Lock(),
+                target_is_open=lambda _target, _now: False,
+                record_target_success=MagicMock(),
+                record_target_failure=MagicMock(),
+                classify_send_error=lambda _error: "send_failed",
+                send_processed_batch_fn=send_batch,
+                send_message_fn=AsyncMock(),
+                fail_fast_limit=3,
+                target_circuit_fail_threshold=3,
+                target_circuit_cooldown_sec=300,
+            )
+        )
+        try:
+            await asyncio.wait_for(two_started.wait(), timeout=1)
+            await asyncio.sleep(0.01)
+            assert max_active == 2
+            assert sorted(started) == ["g1", "g2"]
+            release.set()
+            result = await asyncio.wait_for(task, timeout=1)
+        finally:
+            release.set()
+
+        assert max_active == 2
+        assert result.target_successes == {0: set(targets)}
+        assert result.target_failures == {}
+
+    @pytest.mark.asyncio
+    async def test_slow_failing_target_does_not_block_healthy_target(
+        self, monkeypatch
+    ):
+        real_sleep = asyncio.sleep
+        monkeypatch.setattr(asyncio, "sleep", self._fast_sleep(real_sleep))
+        m = load_dispatcher_module()
+        slow_started = asyncio.Event()
+        slow_release = asyncio.Event()
+        healthy_done = asyncio.Event()
+
+        async def send_batch(*, target_session, **_kwargs):
+            if target_session == "slow":
+                slow_started.set()
+                await slow_release.wait()
+                raise RuntimeError("slow failed")
+            healthy_done.set()
+
+        successes = {0: set()}
+        task = asyncio.create_task(
+            m.dispatch_processed_batches_to_targets(
+                context_target_sessions=["slow", "healthy"],
+                real_batch_count=1,
+                processed_batches=[_batch()],
+                target_successes=successes,
+                target_failures={},
+                deferred_batch_indexes=set(),
+                use_big_merge=False,
+                is_mixed_big_merge=False,
+                forward_cfg={"qq_target_send_concurrency": 2},
+                self_id=123,
+                node_name="bot",
+                get_lock=lambda _session: asyncio.Lock(),
+                target_is_open=lambda _target, _now: False,
+                record_target_success=MagicMock(),
+                record_target_failure=MagicMock(),
+                classify_send_error=lambda _error: "slow_failed",
+                send_processed_batch_fn=send_batch,
+                send_message_fn=AsyncMock(),
+                fail_fast_limit=3,
+                target_circuit_fail_threshold=3,
+                target_circuit_cooldown_sec=300,
+            )
+        )
+        try:
+            await asyncio.wait_for(slow_started.wait(), timeout=1)
+            await asyncio.wait_for(healthy_done.wait(), timeout=1)
+            assert "healthy" in successes[0]
+            assert "slow" not in successes[0]
+            slow_release.set()
+            result = await asyncio.wait_for(task, timeout=1)
+        finally:
+            slow_release.set()
+
+        assert result.target_successes == {0: {"healthy"}}
+        assert result.target_failures == {0: "slow_failed"}
+
+    @pytest.mark.asyncio
+    async def test_target_failure_merge_order_follows_valid_target_order(
+        self, monkeypatch
+    ):
+        real_sleep = asyncio.sleep
+        monkeypatch.setattr(asyncio, "sleep", self._fast_sleep(real_sleep))
+        m = load_dispatcher_module()
+        second_failed = asyncio.Event()
+        completion_order = []
+
+        async def send_batch(*, target_session, **_kwargs):
+            if target_session == "second_fast":
+                completion_order.append(target_session)
+                second_failed.set()
+                raise RuntimeError("second_error")
+            await second_failed.wait()
+            completion_order.append(target_session)
+            raise RuntimeError("first_error")
+
+        failures = {}
+        task = asyncio.create_task(
+            m.dispatch_processed_batches_to_targets(
+                context_target_sessions=["first_slow", "second_fast"],
+                real_batch_count=1,
+                processed_batches=[_batch()],
+                target_successes={0: set()},
+                target_failures=failures,
+                deferred_batch_indexes=set(),
+                use_big_merge=False,
+                is_mixed_big_merge=False,
+                forward_cfg={"qq_target_send_concurrency": 2},
+                self_id=123,
+                node_name="bot",
+                get_lock=lambda _session: asyncio.Lock(),
+                target_is_open=lambda _target, _now: False,
+                record_target_success=MagicMock(),
+                record_target_failure=MagicMock(),
+                classify_send_error=lambda error: str(error),
+                send_processed_batch_fn=send_batch,
+                send_message_fn=AsyncMock(),
+                fail_fast_limit=3,
+                target_circuit_fail_threshold=3,
+                target_circuit_cooldown_sec=300,
+            )
+        )
+
+        result = await asyncio.wait_for(task, timeout=1)
+
+        assert completion_order == ["second_fast", "first_slow"]
+        assert result.target_failures == {0: "first_error"}
+        assert failures == {0: "first_error"}
+
+    @pytest.mark.asyncio
+    async def test_dispatch_propagates_external_cancellation(self):
+        m = load_dispatcher_module()
+        started = 0
+        two_started = asyncio.Event()
+        child_cancelled = asyncio.Event()
+
+        async def send_batch(*, target_session, **_kwargs):
+            nonlocal started
+            started += 1
+            if started >= 2:
+                two_started.set()
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                child_cancelled.set()
+                raise
+
+        task = asyncio.create_task(
+            m.dispatch_processed_batches_to_targets(
+                context_target_sessions=["g1", "g2"],
+                real_batch_count=1,
+                processed_batches=[_batch()],
+                target_successes={0: set()},
+                target_failures={},
+                deferred_batch_indexes=set(),
+                use_big_merge=False,
+                is_mixed_big_merge=False,
+                forward_cfg={"qq_target_send_concurrency": 2},
+                self_id=123,
+                node_name="bot",
+                get_lock=lambda _session: asyncio.Lock(),
+                target_is_open=lambda _target, _now: False,
+                record_target_success=MagicMock(),
+                record_target_failure=MagicMock(),
+                classify_send_error=lambda _error: "send_failed",
+                send_processed_batch_fn=send_batch,
+                send_message_fn=AsyncMock(),
+                fail_fast_limit=3,
+                target_circuit_fail_threshold=3,
+                target_circuit_cooldown_sec=300,
+            )
+        )
+        await asyncio.wait_for(two_started.wait(), timeout=1)
+        task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert child_cancelled.is_set()
+
+
 class TestSendProcessedBatch:
     @pytest.mark.asyncio
     async def test_album_merge_when_should_merge(self):

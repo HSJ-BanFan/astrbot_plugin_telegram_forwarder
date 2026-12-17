@@ -80,3 +80,22 @@ def test_default_content_safety_config_is_disabled_and_complete():
     assert "\\n" not in items["ai_filter_prompt"]["default"]
     assert items["qr_filter_mode"]["default"] == "风险二维码"
     assert "网贷" in items["qr_risk_keywords"]["default"]
+
+
+def test_concurrency_config_schema_defaults_and_ranges():
+    items = load_schema()["forward_config"]["items"]
+
+    assert items["channel_fetch_concurrency"]["type"] == "int"
+    assert items["channel_fetch_concurrency"]["default"] == 4
+    assert items["channel_fetch_concurrency"]["slider"]["min"] == 1
+    assert items["channel_fetch_concurrency"]["slider"]["max"] == 16
+
+    assert items["media_download_concurrency"]["type"] == "int"
+    assert items["media_download_concurrency"]["default"] == 3
+    assert items["media_download_concurrency"]["slider"]["min"] == 1
+    assert items["media_download_concurrency"]["slider"]["max"] == 8
+
+    assert items["qq_target_send_concurrency"]["type"] == "int"
+    assert items["qq_target_send_concurrency"]["default"] == 3
+    assert items["qq_target_send_concurrency"]["slider"]["min"] == 1
+    assert items["qq_target_send_concurrency"]["slider"]["max"] == 8

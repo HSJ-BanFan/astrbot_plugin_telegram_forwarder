@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import json
 import os
 import time
@@ -50,24 +51,43 @@ class Storage:
         初始化存储管理器
         """
         self.data_file = Path(data_file)
+        self._channel_id_index: dict[int, str] = {}
+        self._batch_depth = 0
+        self._dirty = False
         self.persistence = self._load()
 
     def _load(self) -> dict:
         """从文件加载持久化数据"""
         default_data = {"channels": {}}
+        data = default_data
 
         if self.data_file.exists():
             try:
                 with self.data_file.open(encoding="utf-8") as f:
-                    return json.load(f)
+                    data = json.load(f)
             except (OSError, json.JSONDecodeError) as e:
                 logger.warning(f"[Storage] 无法加载数据文件: {e}，将使用默认配置")
-                return default_data
+                data = default_data
 
-        return default_data
+        self._channel_id_index = {}
+        channels = data.get("channels", {}) if isinstance(data, dict) else {}
+        if isinstance(channels, dict):
+            for name, info in channels.items():
+                if not isinstance(info, dict):
+                    continue
+                channel_id = info.get("channel_id")
+                if isinstance(channel_id, int) and not isinstance(channel_id, bool):
+                    self._channel_id_index.setdefault(channel_id, name)
+        return data
 
     def save(self):
         """保存当前数据到文件"""
+        if self._batch_depth > 0:
+            self._dirty = True
+            return
+        self._write_atomic()
+
+    def _write_atomic(self) -> None:
         tmp_file = self.data_file.with_name(f"{self.data_file.name}.tmp")
         try:
             with tmp_file.open("w", encoding="utf-8") as f:
@@ -82,6 +102,18 @@ class Storage:
                     tmp_file.unlink()
             except Exception:
                 pass
+
+    @contextmanager
+    def batch_save(self):
+        """把嵌套期间的所有保存合并为一次原子落盘。"""
+        self._batch_depth += 1
+        try:
+            yield
+        finally:
+            self._batch_depth -= 1
+            if self._batch_depth == 0 and self._dirty:
+                self._dirty = False
+                self._write_atomic()
 
     def get_channel_data(self, channel_name: str) -> dict:
         """获取频道的持久化数据"""
@@ -103,15 +135,37 @@ class Storage:
     def update_channel_id(self, channel_name: str, channel_id: int):
         """更新频道的数字 ID"""
         data = self.get_channel_data(channel_name)
+        old_channel_id = data.get("channel_id")
         if data.get("channel_id") != channel_id:
             data["channel_id"] = channel_id
+            if (
+                old_channel_id is not None
+                and self._channel_id_index.get(old_channel_id) == channel_name
+            ):
+                self._channel_id_index.pop(old_channel_id, None)
+            if channel_id is not None:
+                self._channel_id_index[channel_id] = channel_name
             self.save()
             logger.debug(f"[Storage] 更新频道 {channel_name} 的数字 ID 为 {channel_id}")
+        elif channel_id is not None:
+            self._channel_id_index.setdefault(channel_id, channel_name)
 
     def get_channel_name_by_id(self, channel_id: int) -> str | None:
         """根据数字 ID 获取频道名"""
-        for name, info in self.persistence.get("channels", {}).items():
-            if info.get("channel_id") == channel_id:
+        channels = self.persistence.get("channels", {})
+        if not isinstance(channels, dict):
+            return None
+
+        channel_name = self._channel_id_index.get(channel_id)
+        if channel_name is not None:
+            info = channels.get(channel_name)
+            if isinstance(info, dict) and info.get("channel_id") == channel_id:
+                return channel_name
+            self._channel_id_index.pop(channel_id, None)
+
+        for name, info in channels.items():
+            if isinstance(info, dict) and info.get("channel_id") == channel_id:
+                self._channel_id_index.setdefault(channel_id, name)
                 return name
         return None
 
@@ -185,10 +239,13 @@ class Storage:
 
     def remove_ids_from_pending(self, channel_name: str, msg_ids: list):
         """从待发送队列中移除指定 ID 的消息"""
+        id_set = set(msg_ids)
+        if not id_set:
+            return
         data = self.get_channel_data(channel_name)
         original_len = len(data["pending_queue"])
         data["pending_queue"] = [
-            m for m in data["pending_queue"] if m["id"] not in msg_ids
+            m for m in data["pending_queue"] if m["id"] not in id_set
         ]
         if len(data["pending_queue"]) != original_len:
             self.save()
@@ -207,10 +264,13 @@ class Storage:
         max_delay: int,
         attempted_at: float,
     ) -> None:
+        id_set = set(msg_ids)
+        if not id_set:
+            return
         data = self.get_channel_data(channel_name)
         changed = False
         for item in data["pending_queue"]:
-            if item["id"] not in msg_ids:
+            if item["id"] not in id_set:
                 continue
             normalized = self._normalize_pending_item(item)
             retry_count = normalized["retry_count"] + 1
@@ -230,10 +290,13 @@ class Storage:
             self.save()
 
     def clear_pending_retry(self, channel_name: str, msg_ids: list[int]) -> None:
+        id_set = set(msg_ids)
+        if not id_set:
+            return
         data = self.get_channel_data(channel_name)
         changed = False
         for item in data["pending_queue"]:
-            if item["id"] not in msg_ids:
+            if item["id"] not in id_set:
                 continue
             item.update(
                 {
@@ -254,10 +317,13 @@ class Storage:
     def mark_pending_tg_forwarded(
         self, channel_name: str, msg_ids: list[int], target_channel: str
     ) -> None:
+        id_set = set(msg_ids)
+        if not id_set:
+            return
         data = self.get_channel_data(channel_name)
         changed = False
         for item in data["pending_queue"]:
-            if item["id"] not in msg_ids:
+            if item["id"] not in id_set:
                 continue
             item["last_tg_target"] = target_channel
             changed = True
@@ -267,13 +333,16 @@ class Storage:
     def mark_pending_qq_targets_completed(
         self, channel_name: str, msg_ids: list[int], target_sessions: list[str]
     ) -> None:
+        id_set = set(msg_ids)
+        if not id_set:
+            return
         completed_targets = self._normalize_target_sessions(target_sessions)
         if not completed_targets:
             return
         data = self.get_channel_data(channel_name)
         changed = False
         for item in data["pending_queue"]:
-            if item["id"] not in msg_ids:
+            if item["id"] not in id_set:
                 continue
             current = self._normalize_pending_item(item)["completed_qq_targets"]
             merged = list(dict.fromkeys([*current, *completed_targets]))
@@ -287,16 +356,68 @@ class Storage:
     def clear_pending_qq_targets_completed(
         self, channel_name: str, msg_ids: list[int]
     ) -> None:
+        id_set = set(msg_ids)
+        if not id_set:
+            return
         data = self.get_channel_data(channel_name)
         changed = False
         for item in data["pending_queue"]:
-            if item["id"] not in msg_ids:
+            if item["id"] not in id_set:
                 continue
             if item.get("completed_qq_targets"):
                 item["completed_qq_targets"] = []
                 changed = True
         if changed:
             self.save()
+
+    def reset_pending_retry_backoff(
+        self, channel_name: str, msg_ids: list[int] | None = None
+    ) -> int:
+        """Clear retry backoff without discarding partial delivery progress."""
+        channel_data = self.persistence.get("channels", {}).get(channel_name)
+        if not isinstance(channel_data, dict):
+            return 0
+
+        id_set = set(msg_ids) if msg_ids is not None else None
+        if id_set is not None and not id_set:
+            return 0
+
+        updated = 0
+        for item in channel_data.get("pending_queue", []):
+            if id_set is not None and item.get("id") not in id_set:
+                continue
+            needs_reset = (
+                item.get("retry_count", 0) != 0
+                or item.get("next_retry_at", 0) != 0
+                or bool(item.get("last_error_type", ""))
+                or bool(item.get("last_error_code", ""))
+            )
+            if not needs_reset:
+                continue
+            item.update(
+                {
+                    "retry_count": 0,
+                    "next_retry_at": 0,
+                    "last_error_type": "",
+                    "last_error_code": "",
+                }
+            )
+            updated += 1
+
+        if updated:
+            self.save()
+        return updated
+
+    def remove_pending_item(self, channel_name: str, msg_id: int) -> bool:
+        """Remove one pending item and report whether it existed."""
+        channel_data = self.persistence.get("channels", {}).get(channel_name)
+        if not isinstance(channel_data, dict):
+            return False
+        pending_queue = channel_data.get("pending_queue", [])
+        if not any(item.get("id") == msg_id for item in pending_queue):
+            return False
+        self.remove_ids_from_pending(channel_name, [msg_id])
+        return True
 
     def cleanup_expired_pending(
         self,

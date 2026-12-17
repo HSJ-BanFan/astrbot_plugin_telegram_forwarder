@@ -409,6 +409,39 @@
                 "description": "发送执行间隔 (秒)",
                 "hint": "从待发送队列中提取消息并执行转发的周期"
             },
+            "channel_fetch_concurrency": {
+                "description": "多频道并发抓取上限",
+                "type": "int",
+                "slider": {
+                    "min": 1,
+                    "max": 16,
+                    "step": 1
+                },
+                "default": 4,
+                "hint": "同时抓取 Telegram 频道的最大并发数（1~16，默认 4）"
+            },
+            "media_download_concurrency": {
+                "description": "单批次媒体下载并发上限",
+                "type": "int",
+                "slider": {
+                    "min": 1,
+                    "max": 8,
+                    "step": 1
+                },
+                "default": 3,
+                "hint": "同一 QQ 发送批次内并发下载媒体的最大数量（1~8，默认 3）"
+            },
+            "qq_target_send_concurrency": {
+                "description": "多 QQ 目标并发发送上限",
+                "type": "int",
+                "slider": {
+                    "min": 1,
+                    "max": 8,
+                    "step": 1
+                },
+                "default": 3,
+                "hint": "同时向多个 QQ 目标分发消息的最大并发数（1~8，默认 3）"
+            },
             "batch_size_limit": {
                 "description": "单次发送消息批次上限",
                 "hint": "每批次发送时单次消息数量上限。此值必须 ≥「QQ 大合并」阈值，否则大合并永远不会触发。推荐 10",

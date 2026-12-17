@@ -12,6 +12,9 @@ from ..recall import (
 )
 
 
+_MISSING = object()
+
+
 class TelegramSender:
     """
     负责将消息转发到 Telegram 目标频道
@@ -30,6 +33,8 @@ class TelegramSender:
             if recall_registry is not None
             else RecallRegistry.from_config(config)
         )
+        self._target_entity_cache: dict[object, object] = {}
+        self._target_entity_cache_client: object | None = None
 
     async def _recall_telegram_receipt(
         self, entity: object, receipt: SendReceipt
@@ -101,13 +106,28 @@ class TelegramSender:
                 ):
                     target = int(target)
                 # 获取目标实体
-                target_entity = await self.client.get_entity(target)
+                if self._target_entity_cache_client is not self.client:
+                    self._target_entity_cache.clear()
+                    self._target_entity_cache_client = self.client
+                target_cache_key = target
+                target_entity = self._target_entity_cache.get(
+                    target_cache_key, _MISSING
+                )
+                if target_entity is _MISSING:
+                    target_entity = await self.client.get_entity(target)
+                    self._target_entity_cache[target_cache_key] = target_entity
 
                 # 遍历所有批次进行转发
                 for msgs in batches:
                     if not msgs:
                         continue
-                    forwarded = await self.client.forward_messages(target_entity, msgs)
+                    try:
+                        forwarded = await self.client.forward_messages(
+                            target_entity, msgs
+                        )
+                    except BaseException:
+                        self._target_entity_cache.pop(target_cache_key, None)
+                        raise
                     self._schedule_recall(
                         extract_message_ids(forwarded),
                         target_entity,
@@ -119,3 +139,4 @@ class TelegramSender:
                     )
             except Exception as e:  # noqa: BLE001
                 logger.error(f"[TGSender] Telegram 转发错误: {e}")
+                raise

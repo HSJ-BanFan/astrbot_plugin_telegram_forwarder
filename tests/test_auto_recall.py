@@ -245,6 +245,91 @@ async def test_telegram_sender_preserves_non_numeric_negative_target_name():
     client.forward_messages.assert_awaited_once_with(entity, [SimpleNamespace(id=1)])
 
 
+@pytest.mark.asyncio
+async def test_telegram_sender_propagates_forward_error():
+    from astrbot_plugin_telegram_forwarder.core.senders.telegram import TelegramSender
+
+    entity = object()
+    client = SimpleNamespace(
+        get_entity=AsyncMock(return_value=entity),
+        forward_messages=AsyncMock(side_effect=RuntimeError("telegram down")),
+    )
+    sender = TelegramSender(
+        client,
+        {"target_channel": "target"},
+        recall_registry=RecallRegistry(max_pending=1),
+    )
+
+    with pytest.raises(RuntimeError, match="telegram down"):
+        await sender.send([[SimpleNamespace(id=1)]], "source")
+
+    client.get_entity.assert_awaited_once_with("target")
+
+
+@pytest.mark.asyncio
+async def test_telegram_sender_caches_entity_and_invalidates_on_forward_error():
+    from astrbot_plugin_telegram_forwarder.core.senders.telegram import TelegramSender
+
+    entity = object()
+    client = SimpleNamespace(
+        get_entity=AsyncMock(return_value=entity),
+        forward_messages=AsyncMock(return_value=[]),
+    )
+    sender = TelegramSender(
+        client,
+        {"target_channel": "target"},
+        recall_registry=RecallRegistry(max_pending=1),
+    )
+
+    await sender.send([[SimpleNamespace(id=1)]], "source")
+    await sender.send([[SimpleNamespace(id=2)]], "source")
+    assert client.get_entity.await_count == 1
+
+    client.forward_messages.side_effect = RuntimeError("boom")
+    with pytest.raises(RuntimeError, match="boom"):
+        await sender.send([[SimpleNamespace(id=3)]], "source")
+
+    client.forward_messages.side_effect = None
+    client.forward_messages.return_value = []
+    await sender.send([[SimpleNamespace(id=4)]], "source")
+    assert client.get_entity.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_telegram_sender_entity_cache_tracks_client_object_identity():
+    from astrbot_plugin_telegram_forwarder.core.senders.telegram import TelegramSender
+
+    entity_one = object()
+    entity_two = object()
+    client_one = SimpleNamespace(
+        get_entity=AsyncMock(return_value=entity_one),
+        forward_messages=AsyncMock(return_value=[]),
+    )
+    client_two = SimpleNamespace(
+        get_entity=AsyncMock(return_value=entity_two),
+        forward_messages=AsyncMock(return_value=[]),
+    )
+    sender = TelegramSender(
+        client_one,
+        {"target_channel": "target"},
+        recall_registry=RecallRegistry(max_pending=1),
+    )
+
+    await sender.send([[SimpleNamespace(id=1)]], "source")
+    assert sender._target_entity_cache_client is client_one
+    assert sender._target_entity_cache == {"target": entity_one}
+
+    await sender.send([[SimpleNamespace(id=2)]], "source")
+    client_one.get_entity.assert_awaited_once_with("target")
+
+    sender.client = client_two
+    await sender.send([[SimpleNamespace(id=3)]], "source")
+
+    assert sender._target_entity_cache_client is client_two
+    assert sender._target_entity_cache == {"target": entity_two}
+    client_two.get_entity.assert_awaited_once_with("target")
+
+
 @pytest.mark.parametrize(
     ("origin", "expected_call"),
     [

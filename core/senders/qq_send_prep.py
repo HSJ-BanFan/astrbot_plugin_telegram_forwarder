@@ -121,7 +121,10 @@ def positive_int(value: object, default: int) -> int:
     elif isinstance(value, int):
         resolved = value
     elif isinstance(value, float):
-        resolved = int(value)
+        try:
+            resolved = int(value)
+        except (OverflowError, ValueError):
+            resolved = default
     elif isinstance(value, str):
         try:
             resolved = int(value.strip())

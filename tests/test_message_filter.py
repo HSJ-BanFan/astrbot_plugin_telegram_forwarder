@@ -130,3 +130,50 @@ class TestCombinedRules:
         )
         assert len(result) == 1
         assert result[0][1].text == "clean message"
+
+
+def test_filter_precompiles_regex_once_and_lowercases_keywords(monkeypatch):
+    module = load_filter_module()
+    compile_calls = []
+    original_compile = module.re.compile
+
+    def spy_compile(pattern, flags=0):
+        compile_calls.append((pattern, flags))
+        return original_compile(pattern, flags)
+
+    monkeypatch.setattr(module.re, "compile", spy_compile)
+    message_filter = module.MessageFilter(
+        {
+            "forward_config": {
+                "filter_keywords": ["SPAM"],
+                "filter_regex": r"\b\d{4}\b",
+            }
+        }
+    )
+    messages = [
+        ("ch", _msg("spam")),
+        ("ch", _msg("code 1234")),
+        ("ch", _msg("clean")),
+        ("ch", _msg("also clean")),
+    ]
+
+    result = message_filter.filter_messages(messages)
+
+    assert compile_calls == [(r"\b\d{4}\b", 0)]
+    assert [message.text for _, message in result] == ["clean", "also clean"]
+
+
+def test_invalid_regex_is_logged_once_for_multiple_messages():
+    module = load_filter_module()
+    module.logger.error.reset_mock()
+    message_filter = module.MessageFilter(
+        {"forward_config": {"filter_regex": "((("}}
+    )
+
+    result = message_filter.filter_messages(
+        [("ch", _msg(f"message-{index}")) for index in range(5)]
+    )
+
+    assert len(result) == 5
+    module.logger.error.assert_called_once()
+    assert "Invalid regex pattern" in module.logger.error.call_args.args[0]

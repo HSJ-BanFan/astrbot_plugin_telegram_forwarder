@@ -1,6 +1,7 @@
 import hashlib
 import re
 from datetime import datetime, timezone
+from functools import lru_cache
 
 from telethon.tl.types import Message
 
@@ -9,18 +10,52 @@ from astrbot.api import logger
 from .base import MergeRule
 
 
+@lru_cache(maxsize=512)
+def _compile_ascii_keyword_regex(pattern_str: str) -> re.Pattern[str]:
+    return re.compile(
+        rf"(?<![a-zA-Z0-9]){re.escape(pattern_str)}(?![a-zA-Z0-9])",
+        re.IGNORECASE,
+    )
+
+
 class KeywordNextNMerge(MergeRule):
     """触发关键词消息 + 后续 N 条消息合并为一个逻辑组。"""
 
     def __init__(self, config: dict):
         super().__init__(config)
-        self.trigger_keywords = self._normalize_keywords(
-            config.get("trigger_keywords")
-            or config.get("keywords")
-            or config.get("keyword")
-            or []
-        )
+        self.trigger_keywords = [
+            keyword.lower()
+            for keyword in self._normalize_keywords(
+                config.get("trigger_keywords")
+                or config.get("keywords")
+                or config.get("keyword")
+                or []
+            )
+        ]
+        self._compiled_trigger_keywords: list[
+            tuple[str, re.Pattern[str] | None]
+        ] = [
+            (
+                keyword,
+                _compile_ascii_keyword_regex(keyword)
+                if keyword.isascii()
+                else None,
+            )
+            for keyword in self.trigger_keywords
+        ]
         self.trigger_regex = str(config.get("trigger_regex", "") or "").strip()
+        self._compiled_trigger_regex: re.Pattern[str] | None = None
+        self._trigger_regex_invalid = False
+        if self.trigger_regex:
+            try:
+                self._compiled_trigger_regex = re.compile(
+                    self.trigger_regex, re.IGNORECASE | re.DOTALL
+                )
+            except re.error as e:
+                self._trigger_regex_invalid = True
+                logger.error(
+                    f"[KeywordNextNMerge] 非法触发正则 '{self.trigger_regex}': {e}"
+                )
         self.next_count = self._positive_int(
             config.get("next_count", config.get("merge_count", config.get("count", 2))),
             2,
@@ -152,7 +187,7 @@ class KeywordNextNMerge(MergeRule):
         )
 
     def _has_trigger_condition(self) -> bool:
-        return bool(self.trigger_keywords or self.trigger_regex)
+        return bool(self.trigger_keywords or self._compiled_trigger_regex is not None)
 
     def _is_trigger_message(self, msg: Message) -> bool:
         if not self._has_trigger_condition():
@@ -163,19 +198,15 @@ class KeywordNextNMerge(MergeRule):
             return False
 
         check_text_lower = full_text.lower()
-        for keyword in self.trigger_keywords:
-            if self._is_keyword_matched(keyword, check_text_lower):
+        for keyword, compiled in self._compiled_trigger_keywords:
+            if compiled is not None:
+                if compiled.search(check_text_lower):
+                    return True
+            elif keyword in check_text_lower:
                 return True
 
-        if self.trigger_regex:
-            try:
-                return bool(
-                    re.search(self.trigger_regex, full_text, re.IGNORECASE | re.DOTALL)
-                )
-            except re.error as e:
-                logger.error(
-                    f"[KeywordNextNMerge] 非法触发正则 '{self.trigger_regex}': {e}"
-                )
+        if self._compiled_trigger_regex is not None:
+            return bool(self._compiled_trigger_regex.search(full_text))
         return False
 
     @staticmethod
@@ -218,8 +249,7 @@ class KeywordNextNMerge(MergeRule):
         if not pattern_str:
             return False
         if pattern_str.isascii():
-            regex_pattern = rf"(?<![a-zA-Z0-9]){re.escape(pattern_str)}(?![a-zA-Z0-9])"
-            return bool(re.search(regex_pattern, text, re.IGNORECASE))
+            return bool(_compile_ascii_keyword_regex(pattern_str).search(text))
         return pattern_str in text
 
     def _within_window(self, first: Message, second: Message) -> bool:

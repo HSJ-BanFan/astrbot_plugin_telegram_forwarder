@@ -126,6 +126,7 @@ function cacheElements() {
   ].forEach((id) => {
     els[id] = $(id);
   });
+  for (const id of ["queueDetailList", "retryAllQueueBtn", "channelHealthList", "circuitList", "resetAllCircuitsBtn", "dryRunChannelInput", "dryRunChannelOptions", "dryRunLimitInput", "runDryRunBtn", "dryRunResult", "testSendTargetInput", "testSendTargetOptions", "testSendTextInput", "runTestSendBtn", "testSendResult"]) els[id] = $(id);
 }
 
 export function collectForms({ validate = false } = {}) {

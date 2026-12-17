@@ -1,7 +1,11 @@
 import asyncio
+import math
 import re
-from contextlib import suppress
+import time
+from contextlib import nullcontext, suppress
+from copy import copy as shallow_copy
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 
 from astrbot.api import AstrBotConfig, logger, star
@@ -31,8 +35,64 @@ from .senders.qq import QQSender, QQSendSummary
 from .senders.telegram import TelegramSender
 
 
+@lru_cache(maxsize=512)
+def _compile_ascii_keyword_regex(pattern_str: str) -> re.Pattern[str]:
+    return re.compile(
+        rf"(?<![a-zA-Z0-9]){re.escape(pattern_str)}(?![a-zA-Z0-9])",
+        re.IGNORECASE,
+    )
+
+
+@lru_cache(maxsize=512)
+def _compile_user_regex(
+    pattern: str, flags: int = 0
+) -> tuple[re.Pattern[str] | None, re.error | None]:
+    try:
+        return re.compile(pattern, flags), None
+    except re.error as exc:
+        return None, exc
+
+
+def _extract_flood_wait_seconds(exc: Exception) -> int | None:
+    """Return a positive FloodWait cooldown when *exc* is a FloodWaitError."""
+    is_flood_wait = type(exc).__name__ == "FloodWaitError"
+    if not is_flood_wait:
+        try:
+            from telethon.errors import FloodWaitError
+        except Exception:
+            FloodWaitError = None
+        if FloodWaitError is not None:
+            try:
+                is_flood_wait = isinstance(exc, FloodWaitError)
+            except Exception:
+                is_flood_wait = False
+    if not is_flood_wait:
+        return None
+    try:
+        seconds = int(getattr(exc, "seconds", 1) or 1)
+    except (TypeError, ValueError, OverflowError):
+        return 1
+    return max(1, seconds)
+
+
 def _pending_item_key(item: dict) -> PendingMessageKey:
     return item["channel"], item["id"]
+
+
+def _resolve_album_merge_enabled(forward_cfg: dict) -> bool:
+    raw = forward_cfg.get("qq_album_merge")
+    if raw is None:
+        return True
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        value = raw.strip().lower()
+        if value in {"false", "0", "no", "n", "off", "关闭", "关", "否"}:
+            return False
+        if value in {"true", "1", "yes", "y", "on", "开启", "开", "是"}:
+            return True
+        return True
+    return bool(raw)
 
 
 def _pending_item_keys(items: list[dict]) -> set[PendingMessageKey]:
@@ -153,6 +213,8 @@ class Forwarder:
         self._channel_locks = {}
         # 上次检查时间 (Key: ChannelName)
         self._channel_last_check = {}
+        self._channel_flood_wait_until: dict[str, float] = {}
+        self._channel_health: dict[str, dict] = {}
         # 全局发送锁，确保所有频道的消息按顺序发送，避免交错
         self._global_send_lock = asyncio.Lock()
         # 发送任务锁，避免定时发送与立即发送并发执行导致重复发送
@@ -197,6 +259,440 @@ class Forwarder:
         if channel_name not in self._channel_locks:
             self._channel_locks[channel_name] = asyncio.Lock()
         return self._channel_locks[channel_name]
+
+    def _storage_batch(self):
+        batch_save = getattr(self.storage, "batch_save", None)
+        if callable(batch_save):
+            return batch_save()
+        return nullcontext()
+
+    @staticmethod
+    def _normalize_optional_queue_channel(channel: str | None) -> str | None:
+        raw = str(channel or "").strip()
+        if not raw or raw.lower() == "all":
+            return None
+        return normalize_telegram_channel_name(raw)
+
+    def get_queue_items_snapshot(
+        self, limit: int = 50, now: float | None = None
+    ) -> dict[str, object]:
+        """Return a read-only snapshot of pending queue items."""
+        current_ts = time.time() if now is None else float(now)
+        try:
+            parsed_limit = int(limit)
+        except (TypeError, ValueError):
+            parsed_limit = 50
+        parsed_limit = max(1, min(500, parsed_limit))
+        try:
+            all_pending = list(self.storage.get_all_pending() or [])
+        except Exception:
+            all_pending = []
+
+        retrying_count = 0
+        items: list[dict[str, object]] = []
+        for raw in all_pending:
+            if not isinstance(raw, dict):
+                continue
+            try:
+                retry_count = int(raw.get("retry_count", 0) or 0)
+            except (TypeError, ValueError):
+                retry_count = 0
+            try:
+                next_retry_at = float(raw.get("next_retry_at", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                next_retry_at = 0.0
+            try:
+                item_time = float(raw.get("time", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                item_time = 0.0
+            is_retrying = retry_count > 0 or next_retry_at > current_ts
+            if is_retrying:
+                retrying_count += 1
+            items.append(
+                {
+                    "channel": raw.get("channel", ""),
+                    "id": raw.get("id"),
+                    "time": item_time,
+                    "grouped_id": raw.get("grouped_id"),
+                    "is_monitored": bool(raw.get("is_monitored", False)),
+                    "retry_count": retry_count,
+                    "next_retry_at": next_retry_at,
+                    "retry_in_sec": max(0.0, next_retry_at - current_ts),
+                    "last_error_type": str(raw.get("last_error_type", "") or ""),
+                    "last_target_session": str(
+                        raw.get("last_target_session", "") or ""
+                    ),
+                    "completed_qq_targets": list(
+                        raw.get("completed_qq_targets", []) or []
+                    ),
+                    "_is_retrying": is_retrying,
+                }
+            )
+        items.sort(
+            key=lambda item: (
+                0 if item.get("_is_retrying") else 1,
+                -float(item.get("time", 0.0) or 0.0),
+            )
+        )
+        trimmed = []
+        for item in items[:parsed_limit]:
+            item.pop("_is_retrying", None)
+            trimmed.append(item)
+        return {
+            "total": len(all_pending),
+            "retrying_count": retrying_count,
+            "items": trimmed,
+        }
+
+    def retry_pending_items(
+        self, channel: str | None = None, msg_id: int | None = None
+    ) -> int:
+        """Clear retry backoff for pending items while preserving partial sends."""
+        normalized_channel = self._normalize_optional_queue_channel(channel)
+        normalized_msg_id: int | None = None
+        if msg_id is not None and str(msg_id).strip() != "":
+            try:
+                normalized_msg_id = int(msg_id)
+            except (TypeError, ValueError):
+                return 0
+        storage = self.storage
+        reset_backoff = getattr(storage, "reset_pending_retry_backoff", None)
+        if callable(reset_backoff):
+            if normalized_channel is None:
+                channels: list[str] = []
+                persistence = getattr(storage, "persistence", None)
+                if isinstance(persistence, dict):
+                    stored_channels = persistence.get("channels", {})
+                    if isinstance(stored_channels, dict):
+                        channels = [str(name) for name in stored_channels.keys()]
+                if not channels:
+                    try:
+                        channels = list(
+                            dict.fromkeys(
+                                str(item.get("channel"))
+                                for item in storage.get_all_pending()
+                                if item.get("channel")
+                            )
+                        )
+                    except Exception:
+                        channels = []
+            else:
+                channels = [normalized_channel]
+            updated = 0
+            with self._storage_batch():
+                for channel_name in channels:
+                    updated += int(
+                        reset_backoff(
+                            channel_name,
+                            [normalized_msg_id]
+                            if normalized_msg_id is not None
+                            else None,
+                        )
+                        or 0
+                    )
+            return updated
+
+        def _reset_item(item: dict) -> bool:
+            if normalized_msg_id is not None and item.get("id") != normalized_msg_id:
+                return False
+            if not (
+                item.get("retry_count", 0)
+                or item.get("next_retry_at", 0)
+                or item.get("last_error_type", "")
+                or item.get("last_error_code", "")
+            ):
+                return False
+            item.update(
+                {
+                    "retry_count": 0,
+                    "next_retry_at": 0,
+                    "last_error_type": "",
+                    "last_error_code": "",
+                }
+            )
+            return True
+
+        updated = 0
+        persistence = getattr(storage, "persistence", None)
+        if isinstance(persistence, dict) and isinstance(
+            persistence.get("channels"), dict
+        ):
+            for ch_name, channel_data in persistence["channels"].items():
+                if normalized_channel is not None and ch_name != normalized_channel:
+                    continue
+                if not isinstance(channel_data, dict):
+                    continue
+                for item in channel_data.get("pending_queue", []):
+                    if isinstance(item, dict) and _reset_item(item):
+                        updated += 1
+        elif callable(getattr(storage, "get_channel_data", None)):
+            data = (
+                storage.get_channel_data(normalized_channel)
+                if normalized_channel is not None
+                else {}
+            )
+            if isinstance(data, dict):
+                for item in data.get("pending_queue", []):
+                    if isinstance(item, dict) and _reset_item(item):
+                        updated += 1
+        elif isinstance(getattr(storage, "pending", None), list):
+            for item in storage.pending:
+                if not isinstance(item, dict):
+                    continue
+                if (
+                    normalized_channel is not None
+                    and item.get("channel") != normalized_channel
+                ):
+                    continue
+                if _reset_item(item):
+                    updated += 1
+        if updated and callable(getattr(storage, "save", None)):
+            storage.save()
+        return updated
+
+    def remove_pending_item(self, channel: str, msg_id: int) -> bool:
+        """Remove a single pending item from a channel queue."""
+        normalized_channel = normalize_telegram_channel_name(
+            str(channel or "").strip()
+        )
+        if not normalized_channel:
+            return False
+        try:
+            normalized_msg_id = int(msg_id)
+        except (TypeError, ValueError):
+            return False
+
+        storage = self.storage
+        remover = getattr(storage, "remove_pending_item", None)
+        if callable(remover):
+            with self._storage_batch():
+                return bool(remover(normalized_channel, normalized_msg_id))
+
+        remove_ids = getattr(storage, "remove_ids_from_pending", None)
+        if not callable(remove_ids):
+            return False
+        exists = False
+        get_data = getattr(storage, "get_channel_data", None)
+        if callable(get_data):
+            data = get_data(normalized_channel)
+            if isinstance(data, dict):
+                exists = any(
+                    isinstance(item, dict) and item.get("id") == normalized_msg_id
+                    for item in data.get("pending_queue", [])
+                )
+        if not exists:
+            persistence = getattr(storage, "persistence", None)
+            if isinstance(persistence, dict):
+                channel_data = (
+                    persistence.get("channels", {}) or {}
+                ).get(normalized_channel)
+                if isinstance(channel_data, dict):
+                    exists = any(
+                        isinstance(item, dict)
+                        and item.get("id") == normalized_msg_id
+                        for item in channel_data.get("pending_queue", [])
+                    )
+        if not exists:
+            return False
+        with self._storage_batch():
+            remove_ids(normalized_channel, [normalized_msg_id])
+        return True
+
+    @staticmethod
+    def _message_type_label(msg: Message) -> str:
+        if getattr(msg, "photo", None):
+            return "图片"
+        if getattr(msg, "video", None):
+            return "视频"
+        if getattr(msg, "voice", None) or getattr(msg, "audio", None):
+            return "音频"
+        if getattr(msg, "document", None):
+            return "文件"
+        return "文字"
+
+    @staticmethod
+    def _message_declared_file_size(msg: Message) -> int:
+        media = getattr(msg, "media", None)
+        document = getattr(media, "document", None) if media else None
+        if document is not None and hasattr(document, "size"):
+            try:
+                return int(getattr(document, "size", 0) or 0)
+            except (TypeError, ValueError):
+                pass
+        file_obj = getattr(msg, "file", None)
+        if file_obj is not None and hasattr(file_obj, "size"):
+            try:
+                return int(getattr(file_obj, "size", 0) or 0)
+            except (TypeError, ValueError):
+                return 0
+        return 0
+
+    async def dry_run_channel(
+        self, channel_name: str, limit: int = 10
+    ) -> dict[str, object]:
+        """Read-only preview of how latest channel messages would be handled."""
+        channel = normalize_telegram_channel_name(str(channel_name or "").strip())
+        if not channel:
+            raise ValueError("频道名不能为空")
+        try:
+            parsed_limit = int(limit)
+        except (TypeError, ValueError):
+            parsed_limit = 10
+        limit = max(1, min(20, parsed_limit))
+
+        if not await self._ensure_client_ready():
+            raise RuntimeError("Telegram 客户端未连接或未授权")
+
+        effective_cfg = self._get_effective_config(channel)
+        global_cfg = self.config.get("forward_config", {})
+
+        raw_messages = await self.client.get_messages(
+            to_telethon_entity(channel), limit=limit
+        )
+        if raw_messages is None:
+            raw_messages = []
+        elif not isinstance(raw_messages, list):
+            raw_messages = [raw_messages]
+        messages = [
+            msg
+            for msg in raw_messages
+            if msg is not None and getattr(msg, "id", None) is not None
+        ]
+        messages.sort(key=lambda msg: msg.id)
+
+        copies = [shallow_copy(msg) for msg in messages]
+        merged_pairs = self.message_merger.merge_messages(
+            [(channel, msg) for msg in copies]
+        )
+        merge_group_by_id: dict[object, object] = {}
+        for _, merged_msg in merged_pairs:
+            msg_id = getattr(merged_msg, "id", None)
+            if msg_id is not None:
+                merge_group_by_id[msg_id] = getattr(
+                    merged_msg, "_merge_group_id", None
+                )
+
+        forward_types = set(effective_cfg.get("forward_types", []))
+        max_file_size = effective_cfg.get("max_file_size", 0) or 0
+        filter_spoiler = bool(effective_cfg.get("filter_spoiler_messages", False))
+
+        prelim: list[dict[str, object]] = []
+        album_filter_reasons: dict[object, str] = {}
+        for msg in messages:
+            msg_type = self._message_type_label(msg)
+            decision = "forward"
+            reason = ""
+            if msg_type not in forward_types:
+                decision, reason = "filtered", f"类型 {msg_type} 不在转发类型中"
+            elif max_file_size and msg_type != "图片":
+                if self._message_declared_file_size(msg) > max_file_size * 1024 * 1024:
+                    decision, reason = (
+                        "filtered",
+                        f"文件大小超过限制 ({max_file_size} MB)",
+                    )
+            if (
+                decision == "forward"
+                and filter_spoiler
+                and self._is_spoiler_message(msg)
+            ):
+                decision, reason = "filtered", "遮罩/剧透消息"
+            if decision == "forward" and self._is_text_filter_matched(
+                msg, effective_cfg
+            ):
+                decision, reason = "filtered", "命中文本过滤规则"
+
+            grouped_id = getattr(msg, "grouped_id", None)
+            if (
+                grouped_id
+                and decision == "filtered"
+                and reason in ("遮罩/剧透消息", "命中文本过滤规则")
+            ):
+                album_filter_reasons.setdefault(grouped_id, reason)
+
+            preview = self._build_message_search_text(msg).strip()
+            preview = re.sub(r"\s+", " ", preview)
+            if len(preview) > 80:
+                preview = preview[:77] + "..."
+            msg_date = getattr(msg, "date", None)
+            if isinstance(msg_date, datetime):
+                date_value: float = msg_date.timestamp()
+            elif isinstance(msg_date, (int, float)):
+                date_value = float(msg_date)
+            else:
+                date_value = 0.0
+            prelim.append(
+                {
+                    "id": msg.id,
+                    "date": date_value,
+                    "type": msg_type,
+                    "text_preview": preview,
+                    "grouped_id": grouped_id,
+                    "merge_group_id": merge_group_by_id.get(msg.id),
+                    "monitored": bool(
+                        self._is_monitor_matched(msg, effective_cfg)
+                    ),
+                    "decision": decision,
+                    "reason": reason,
+                }
+            )
+
+        for item in prelim:
+            if item["decision"] == "filtered":
+                continue
+            grouped_id = item.get("grouped_id")
+            if grouped_id and grouped_id in album_filter_reasons:
+                item["decision"] = "filtered"
+                item["reason"] = "同相册消息命中过滤"
+
+        summary = {
+            "total": len(prelim),
+            "would_forward": sum(
+                1 for item in prelim if item["decision"] == "forward"
+            ),
+            "would_filter": sum(
+                1 for item in prelim if item["decision"] == "filtered"
+            ),
+            "monitored_hits": sum(1 for item in prelim if item["monitored"]),
+        }
+
+        visual_enabled = []
+        if global_cfg.get("ai_filter_enabled", False):
+            visual_enabled.append("AI 内容过滤")
+        if global_cfg.get("qr_filter_enabled", False):
+            visual_enabled.append("本地二维码过滤")
+        if effective_cfg.get("filter_qr_code_images", False):
+            visual_enabled.append("二维码图片过滤")
+        visual_filters_note = (
+            "已启用视觉相关过滤（"
+            + "、".join(visual_enabled)
+            + "）；Dry-Run 不下载媒体、不调用 AI 或二维码检测，实际发送时才会执行。"
+            if visual_enabled
+            else ""
+        )
+
+        return {
+            "channel": channel,
+            "effective_targets": {
+                "qq": list(
+                    effective_cfg.get("effective_target_qq_sessions", []) or []
+                ),
+                "telegram": str(self.config.get("target_channel", "") or "").strip(),
+            },
+            "album_merge": bool(_resolve_album_merge_enabled(global_cfg)),
+            "visual_filters_note": visual_filters_note,
+            "summary": summary,
+            "items": prelim,
+        }
+
+    async def send_test_message(
+        self, target: str, text: str | None = None
+    ) -> dict[str, object]:
+        """Delegate a diagnostic send to the QQ sender."""
+        qq_sender = getattr(self, "qq_sender", None)
+        send_test = getattr(qq_sender, "send_test_message", None)
+        if not callable(send_test):
+            raise RuntimeError("QQ 发送器未初始化")
+        return await send_test(target, text=text)
 
     def _sync_client_refs(self):
         """保持 Forwarder 内部 client 引用与 wrapper 最新 client 一致。"""
@@ -421,8 +917,7 @@ class Forwarder:
         if not pattern_str:
             return False
         if pattern_str.isascii():
-            regex_pattern = rf"(?<![a-zA-Z0-9]){re.escape(pattern_str)}(?![a-zA-Z0-9])"
-            return bool(re.search(regex_pattern, text, re.IGNORECASE))
+            return bool(_compile_ascii_keyword_regex(pattern_str).search(text))
         return pattern_str in text
 
     @staticmethod
@@ -464,7 +959,7 @@ class Forwarder:
     def _positive_int(value, fallback: int, minimum: int = 1) -> int:
         try:
             parsed = int(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             parsed = fallback
         return max(minimum, parsed)
 
@@ -572,11 +1067,14 @@ class Forwarder:
         for pattern in monitor_patterns:
             if not pattern:
                 continue
-            try:
-                if re.search(pattern, full_check_text, re.IGNORECASE | re.DOTALL):
-                    return True
-            except re.error as e:
-                logger.error(f"[Monitor] 非法正则表达式 '{pattern}': {e}")
+            compiled, regex_error = _compile_user_regex(
+                pattern, re.IGNORECASE | re.DOTALL
+            )
+            if regex_error is not None:
+                logger.error(f"[Monitor] 非法正则表达式 '{pattern}': {regex_error}")
+                continue
+            if compiled.search(full_check_text):
+                return True
         return False
 
     def _is_text_filter_matched(self, msg: Message, effective_cfg: dict) -> bool:
@@ -595,23 +1093,71 @@ class Forwarder:
 
         for pattern in patterns:
             if pattern:
-                try:
-                    if re.search(
-                        pattern,
-                        full_check_text,
-                        re.IGNORECASE | re.DOTALL,
-                    ):
-                        logger.info(
-                            f"[Filter] 消息 {msg.id} 命中正则匹配: {pattern[:30]}..."
-                        )
-                        should_skip = True
-                        break
-                except re.error as e:
-                    logger.error(f"[Filter] 非法正则表达式 '{pattern}': {e}")
+                compiled, regex_error = _compile_user_regex(
+                    pattern, re.IGNORECASE | re.DOTALL
+                )
+                if regex_error is not None:
+                    logger.error(
+                        f"[Filter] 非法正则表达式 '{pattern}': {regex_error}"
+                    )
+                    continue
+                if compiled.search(full_check_text):
+                    logger.info(
+                        f"[Filter] 消息 {msg.id} 命中正则匹配: {pattern[:30]}..."
+                    )
+                    should_skip = True
+                    break
 
         return should_skip
 
-    async def _is_content_safety_matched(self, msg: Message) -> bool:
+    @staticmethod
+    def _content_safety_max_image_bytes(config: dict) -> int:
+        try:
+            max_image_mb = int(config.get("content_filter_max_image_mb") or 5)
+        except (TypeError, ValueError):
+            max_image_mb = 5
+        return max(1, max_image_mb) * 1024 * 1024
+
+    @classmethod
+    def _needs_content_safety_image_bytes(cls, msg: Message, config: dict) -> bool:
+        if not (
+            config.get("ai_filter_enabled", False)
+            or config.get("qr_filter_enabled", False)
+        ):
+            return False
+        mime_type = str(getattr(getattr(msg, "file", None), "mime_type", "") or "")
+        if not (getattr(msg, "photo", None) or mime_type.startswith("image/")):
+            return False
+        max_bytes = cls._content_safety_max_image_bytes(config)
+        declared_size = int(getattr(getattr(msg, "file", None), "size", 0) or 0)
+        return declared_size <= max_bytes
+
+    async def _prefetch_filter_image_bytes(
+        self, msg: Message, effective_cfg: dict, forward_cfg: dict
+    ) -> bytes | None:
+        needs_content_safety_bytes = self._needs_content_safety_image_bytes(
+            msg, forward_cfg
+        )
+        needs_qr_code_bytes = bool(
+            effective_cfg.get("filter_qr_code_images", False)
+            and getattr(msg, "photo", None)
+        )
+        if not needs_content_safety_bytes and not needs_qr_code_bytes:
+            return None
+        try:
+            image_bytes = await self.client.download_media(msg, file=bytes)
+            return image_bytes or b""
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.info(
+                f"[ContentSafety] 消息 {getattr(msg, 'id', '?')} 图片读取失败: {type(exc).__name__}"
+            )
+            return b""
+
+    async def _is_content_safety_matched(
+        self, msg: Message, prefetched_image_bytes: bytes | None = None
+    ) -> bool:
         config = self.config.get("forward_config", {})
         if not config.get("ai_filter_enabled", False) and not config.get(
             "qr_filter_enabled", False
@@ -619,14 +1165,11 @@ class Forwarder:
             return False
 
         image_bytes = None
+        max_bytes = None
         mime_type = str(getattr(getattr(msg, "file", None), "mime_type", "") or "")
         is_image = bool(getattr(msg, "photo", None)) or mime_type.startswith("image/")
         if is_image:
-            try:
-                max_image_mb = int(config.get("content_filter_max_image_mb") or 5)
-            except (TypeError, ValueError):
-                max_image_mb = 5
-            max_bytes = max(1, max_image_mb) * 1024 * 1024
+            max_bytes = self._content_safety_max_image_bytes(config)
             declared_size = int(getattr(getattr(msg, "file", None), "size", 0) or 0)
             if declared_size > max_bytes:
                 logger.info(
@@ -635,17 +1178,23 @@ class Forwarder:
                 is_image = False
 
         if is_image:
-            try:
-                image_bytes = await self.client.download_media(msg, file=bytes)
-                if image_bytes and len(image_bytes) > max_bytes:
+            if prefetched_image_bytes is None:
+                try:
+                    image_bytes = await self.client.download_media(msg, file=bytes)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
                     logger.info(
-                        f"[ContentSafety] 消息 {msg.id} 图片超过分析大小限制，跳过视觉过滤。"
+                        f"[ContentSafety] 消息 {msg.id} 图片读取失败: {type(exc).__name__}"
                     )
                     image_bytes = None
-            except Exception as exc:
+            else:
+                image_bytes = prefetched_image_bytes or None
+            if image_bytes and max_bytes is not None and len(image_bytes) > max_bytes:
                 logger.info(
-                    f"[ContentSafety] 消息 {msg.id} 图片读取失败: {type(exc).__name__}"
+                    f"[ContentSafety] 消息 {msg.id} 图片超过分析大小限制，跳过视觉过滤。"
                 )
+                image_bytes = None
 
         qr_result = {"filter": False, "msg": "二维码过滤未启用"}
         if config.get("qr_filter_enabled", False):
@@ -866,6 +1415,14 @@ class Forwarder:
         logger.debug(
             f"[Capture] 开始检查 Telegram 频道更新 (共 {len(channels_config)} 个频道)..."
         )
+        forward_cfg = self.config.get("forward_config", {})
+        fetch_concurrency = min(
+            16,
+            self._positive_int(
+                forward_cfg.get("channel_fetch_concurrency", 4), 4
+            ),
+        )
+        fetch_semaphore = asyncio.Semaphore(fetch_concurrency)
 
         async def fetch_one(cfg):
             try:
@@ -875,6 +1432,17 @@ class Forwarder:
                 if not channel_name:
                     return 0, []
                 clear_generation = self._queue_clear_generation
+                now = datetime.now().timestamp()
+                flood_wait_until = getattr(
+                    self, "_channel_flood_wait_until", {}
+                ).get(channel_name, 0.0)
+                if now < flood_wait_until:
+                    remaining_seconds = int(math.ceil(flood_wait_until - now))
+                    logger.warning(
+                        f"[Capture] 频道 {channel_name} 处于 FloodWait 冷却中，"
+                        f"剩余 {remaining_seconds}s，跳过本轮拉取。"
+                    )
+                    return 0, []
 
                 effective_cfg = self._get_effective_config(channel_name)
 
@@ -882,7 +1450,6 @@ class Forwarder:
                 msg_limit = effective_cfg["msg_limit"]
 
                 # 1. 优先检查抓取间隔，没到时间直接退出，避免无效开销
-                now = datetime.now().timestamp()
                 last_check = self._channel_last_check.get(channel_name, 0)
                 if not force and now - last_check < interval:
                     return 0, []
@@ -923,22 +1490,23 @@ class Forwarder:
                         return 0, []
                     self._channel_last_check[channel_name] = now
                     logger.debug(f"[Capture] 正在拉取: {channel_name}")
-                    messages = await self._fetch_channel_messages(
-                        channel_name, start_date, msg_limit
-                    )
-                    if self._queue_clear_stale(clear_generation):
-                        logger.info(
-                            f"[Capture] 频道 {channel_name} 在队列清空期间跳过本轮入队。"
+                    async with fetch_semaphore:
+                        messages = await self._fetch_channel_messages(
+                            channel_name, start_date, msg_limit
                         )
-                        return 0, []
-                    messages = await self._prepare_album_boundaries(
-                        channel_name, messages, msg_limit
-                    )
-                    if self._queue_clear_stale(clear_generation):
-                        logger.info(
-                            f"[Capture] 频道 {channel_name} 在队列清空期间跳过本轮入队。"
+                        if self._queue_clear_stale(clear_generation):
+                            logger.info(
+                                f"[Capture] 频道 {channel_name} 在队列清空期间跳过本轮入队。"
+                            )
+                            return 0, []
+                        messages = await self._prepare_album_boundaries(
+                            channel_name, messages, msg_limit
                         )
-                        return 0, []
+                        if self._queue_clear_stale(clear_generation):
+                            logger.info(
+                                f"[Capture] 频道 {channel_name} 在队列清空期间跳过本轮入队。"
+                            )
+                            return 0, []
                     monitor_hit_count = 0
                     monitor_hit_targets = []
                     added_count = 0
@@ -991,12 +1559,13 @@ class Forwarder:
                                 }
                             )
 
-                        added_count = self.storage.add_batch_to_pending_queue(
-                            channel_name, pending_items
-                        )
+                        with self._storage_batch():
+                            added_count = self.storage.add_batch_to_pending_queue(
+                                channel_name, pending_items
+                            )
 
-                        max_id = max(m.id for m in messages)
-                        self.storage.update_last_id(channel_name, max_id)
+                            max_id = max(m.id for m in messages)
+                            self.storage.update_last_id(channel_name, max_id)
 
                         logger.info(
                             f"[Capture] 频道 {channel_name} 成功拉取 {len(messages)} 条消息 (ID: {max_id})"
@@ -1261,6 +1830,27 @@ class Forwarder:
         monitored_only: bool = False,
         monitor_targets: set | None = None,
     ) -> SendReport:
+        try:
+            return await self._send_pending_messages_cycle(
+                force_immediate=force_immediate,
+                monitored_only=monitored_only,
+                monitor_targets=monitor_targets,
+            )
+        finally:
+            clear_prefetched = getattr(
+                getattr(self, "downloader", None),
+                "clear_prefetched_images",
+                None,
+            )
+            if callable(clear_prefetched):
+                clear_prefetched()
+
+    async def _send_pending_messages_cycle(
+        self,
+        force_immediate: bool = False,
+        monitored_only: bool = False,
+        monitor_targets: set | None = None,
+    ) -> SendReport:
         """
         从待发送队列中提取消息并执行转发
         """
@@ -1287,6 +1877,14 @@ class Forwarder:
             self.stats.setdefault("acked_messages", 0)
             self.stats.setdefault("failed_messages", 0)
             self.stats.setdefault("deferred_messages", 0)
+            effective_config_cache: dict[str, dict] = {}
+
+            def get_effective_config(channel_name: str) -> dict:
+                if channel_name not in effective_config_cache:
+                    effective_config_cache[channel_name] = self._get_effective_config(
+                        channel_name
+                    )
+                return effective_config_cache[channel_name]
 
             all_pending = self.storage.get_all_pending()
             queue_size = len(all_pending) if all_pending else 0
@@ -1397,7 +1995,7 @@ class Forwarder:
             # 优先级排序逻辑
             source_channels = self.config.get("source_channels", [])
             channel_priorities = {
-                cfg.get("channel_username"): self._get_effective_config(
+                cfg.get("channel_username"): get_effective_config(
                     cfg.get("channel_username")
                 )["priority"]
                 for cfg in source_channels
@@ -1439,6 +2037,13 @@ class Forwarder:
                 ),
                 5,
             )
+            album_index: dict[tuple[str, object], list[dict]] = {}
+            for item in valid_pending:
+                grouped_id = item.get("grouped_id")
+                if grouped_id:
+                    album_index.setdefault(
+                        (item["channel"], grouped_id), []
+                    ).append(item)
 
             while logical_sent_count < batch_limit and pending_idx < len(valid_pending):
                 # 1. 提取下一组元数据进行尝试
@@ -1459,18 +2064,15 @@ class Forwarder:
                     if item_key in processed_keys:
                         continue
 
-                    logical_id = (
-                        item.get("grouped_id")
-                        or f"single_{item['channel']}_{item['id']}"
-                    )
-                    if item.get("grouped_id"):
-                        gid = item["grouped_id"]
+                    grouped_id = item.get("grouped_id")
+                    if grouped_id:
+                        logical_id = (
+                            "album",
+                            item["channel"],
+                            grouped_id,
+                        )
                         channel = item["channel"]
-                        album_items = [
-                            i
-                            for i in valid_pending
-                            if i.get("grouped_id") == gid and i["channel"] == channel
-                        ]
+                        album_items = album_index.get((channel, grouped_id), [])
 
                         unit_items = []
                         for a_item in album_items:
@@ -1484,6 +2086,11 @@ class Forwarder:
                             current_try_logical_map[logical_id] = unit_items
                             current_try_logical_units += 1
                     else:
+                        logical_id = (
+                            "single",
+                            item["channel"],
+                            item["id"],
+                        )
                         current_try_meta.append(item)
                         current_try_logical_map[logical_id] = [item]
                         processed_keys.add(item_key)
@@ -1538,7 +2145,7 @@ class Forwarder:
                             len(self.storage.get_all_pending()),
                         )
                     try:
-                        effective_cfg = self._get_effective_config(channel)
+                        effective_cfg = get_effective_config(channel)
                         msgs = await self.client.get_messages(
                             to_telethon_entity(channel), ids=ids
                         )
@@ -1620,9 +2227,23 @@ class Forwarder:
 
                             # 关键词/正则过滤
                             should_skip = self._is_text_filter_matched(m, effective_cfg)
+                            image_bytes: bytes | None = None
 
                             if not should_skip:
-                                should_skip = await self._is_content_safety_matched(m)
+                                image_bytes = await self._prefetch_filter_image_bytes(
+                                    m, effective_cfg, global_cfg
+                                )
+                                if image_bytes is None:
+                                    should_skip = await self._is_content_safety_matched(
+                                        m
+                                    )
+                                else:
+                                    should_skip = (
+                                        await self._is_content_safety_matched(
+                                            m,
+                                            prefetched_image_bytes=image_bytes,
+                                        )
+                                    )
 
                             if should_skip:
                                 individually_skipped_keys.add((channel, m.id))
@@ -1634,7 +2255,9 @@ class Forwarder:
 
                             if effective_cfg.get(
                                 "filter_qr_code_images", False
-                            ) and await self.downloader.contains_qr_code(m):
+                            ) and await self.downloader.contains_qr_code(
+                                m, image_bytes=image_bytes
+                            ):
                                 logger.info(
                                     f"[Filter] 消息 {m.id} 的图片包含二维码，已跳过。"
                                 )
@@ -1644,6 +2267,15 @@ class Forwarder:
                                         (channel, meta["grouped_id"])
                                     )
                                 continue
+
+                            if image_bytes:
+                                register_prefetched = getattr(
+                                    self.downloader,
+                                    "register_prefetched_image",
+                                    None,
+                                )
+                                if callable(register_prefetched):
+                                    register_prefetched(m, image_bytes)
                     except Exception as e:
                         error_msg = str(e)
                         if "database disk image is malformed" in error_msg:
@@ -1778,33 +2410,34 @@ class Forwarder:
                         for item in all_processed_meta
                         if _pending_item_key(item) in all_fetched_keys
                     )
-                    if removable_ids:
-                        chan_to_ids_processed = {}
-                        for item in all_processed_meta:
-                            if (item["channel"], item["id"]) in all_fetched_keys:
-                                c = item["channel"]
-                                if c not in chan_to_ids_processed:
-                                    chan_to_ids_processed[c] = []
-                                chan_to_ids_processed[c].append(item["id"])
-                        for channel, ids in chan_to_ids_processed.items():
+                    with self._storage_batch():
+                        if removable_ids:
+                            chan_to_ids_processed = {}
+                            for item in all_processed_meta:
+                                if (item["channel"], item["id"]) in all_fetched_keys:
+                                    c = item["channel"]
+                                    if c not in chan_to_ids_processed:
+                                        chan_to_ids_processed[c] = []
+                                    chan_to_ids_processed[c].append(item["id"])
+                            for channel, ids in chan_to_ids_processed.items():
+                                self.storage.remove_ids_from_pending(channel, ids)
+                        for channel, ids in refetch_miss_retained_by_channel.items():
+                            reset_refetch_miss_retry_state(channel, ids)
+                            self.storage.mark_pending_retry(
+                                channel,
+                                ids,
+                                error_type="refetch_miss",
+                                target_session="",
+                                base_delay=global_cfg.get(
+                                    "pending_retry_base_delay_sec", 60
+                                ),
+                                max_delay=global_cfg.get(
+                                    "pending_retry_max_delay_sec", 1800
+                                ),
+                                attempted_at=refetch_miss_attempted_at,
+                            )
+                        for channel, ids in refetch_miss_cleaned_by_channel.items():
                             self.storage.remove_ids_from_pending(channel, ids)
-                    for channel, ids in refetch_miss_retained_by_channel.items():
-                        reset_refetch_miss_retry_state(channel, ids)
-                        self.storage.mark_pending_retry(
-                            channel,
-                            ids,
-                            error_type="refetch_miss",
-                            target_session="",
-                            base_delay=global_cfg.get(
-                                "pending_retry_base_delay_sec", 60
-                            ),
-                            max_delay=global_cfg.get(
-                                "pending_retry_max_delay_sec", 1800
-                            ),
-                            attempted_at=refetch_miss_attempted_at,
-                        )
-                    for channel, ids in refetch_miss_cleaned_by_channel.items():
-                        self.storage.remove_ids_from_pending(channel, ids)
                     retained_ids = [
                         item_id
                         for ids in refetch_miss_retained_by_channel.values()
@@ -1838,7 +2471,7 @@ class Forwarder:
             batch_meta = []
             tg_target = str(self.config.get("target_channel", "") or "").strip()
             for msgs, channel in final_batches:
-                effective_cfg = self._get_effective_config(channel)
+                effective_cfg = get_effective_config(channel)
                 target_sessions = effective_cfg.get("effective_target_qq_sessions", [])
                 batch_meta.append(
                     {
@@ -1883,7 +2516,8 @@ class Forwarder:
                         len(self.storage.get_all_pending()),
                     )
                 send_summary = await self._send_sorted_messages_in_batches(
-                    final_batches
+                    final_batches,
+                    effective_config_cache=effective_config_cache,
                 )
             except asyncio.CancelledError:
                 if self._queue_clear_stale(clear_generation):
@@ -1933,233 +2567,234 @@ class Forwarder:
                         attempted_batch_indexes=synthetic_ack_indexes,
                     )
             finally:
-                effective_strict_ack = False
-                delivery_feedback_available = send_summary is not None and hasattr(
-                    send_summary, "attempted_batch_indexes"
-                )
-                attempted_indexes = (
-                    getattr(send_summary, "attempted_batch_indexes", ())
-                    if delivery_feedback_available
-                    else range(len(batch_meta))
-                )
-                report.attempted.update(
-                    _batch_index_keys(batch_meta, attempted_indexes)
-                )
-                should_writeback = not self._queue_clear_stale(clear_generation)
-                if not should_writeback:
-                    writeback_terminal_reason = SendTerminalReason.QUEUE_CLEARED
-                    logger.info("[Send] 队列清空期间丢弃本轮发送结果。")
-                if should_writeback and send_summary is not None:
-                    attempted_at = datetime.now().timestamp()
-                    strict_ack = global_cfg.get(
-                        "send_result_strict_ack", False
-                    ) or self._has_multi_qq_targets(batch_meta, send_summary)
-                    effective_strict_ack = strict_ack
-                    if strict_ack:
-                        acked_indexes = {
-                            index
-                            for index in send_summary.acked_batch_indexes
+                with self._storage_batch():
+                    effective_strict_ack = False
+                    delivery_feedback_available = send_summary is not None and hasattr(
+                        send_summary, "attempted_batch_indexes"
+                    )
+                    attempted_indexes = (
+                        getattr(send_summary, "attempted_batch_indexes", ())
+                        if delivery_feedback_available
+                        else range(len(batch_meta))
+                    )
+                    report.attempted.update(
+                        _batch_index_keys(batch_meta, attempted_indexes)
+                    )
+                    should_writeback = not self._queue_clear_stale(clear_generation)
+                    if not should_writeback:
+                        writeback_terminal_reason = SendTerminalReason.QUEUE_CLEARED
+                        logger.info("[Send] 队列清空期间丢弃本轮发送结果。")
+                    if should_writeback and send_summary is not None:
+                        attempted_at = datetime.now().timestamp()
+                        strict_ack = global_cfg.get(
+                            "send_result_strict_ack", False
+                        ) or self._has_multi_qq_targets(batch_meta, send_summary)
+                        effective_strict_ack = strict_ack
+                        if strict_ack:
+                            acked_indexes = {
+                                index
+                                for index in send_summary.acked_batch_indexes
+                                if 0 <= index < len(batch_meta)
+                            }
+                            attempted_indexes = {
+                                index
+                                for index, meta in enumerate(batch_meta)
+                                if meta.get("qq_attempted", False)
+                            }
+                            removable_indexes = acked_indexes | (
+                                set(range(len(batch_meta))) - attempted_indexes
+                            )
+                            removable_summary = QQSendSummary(
+                                acked_batch_indexes=tuple(sorted(removable_indexes)),
+                                failed_batch_indexes=tuple(
+                                    index
+                                    for index in send_summary.failed_batch_indexes
+                                    if 0 <= index < len(batch_meta)
+                                    and batch_meta[index].get("qq_attempted", False)
+                                ),
+                                deferred_batch_indexes=tuple(
+                                    index
+                                    for index in send_summary.deferred_batch_indexes
+                                    if 0 <= index < len(batch_meta)
+                                    and batch_meta[index].get("qq_attempted", False)
+                                ),
+                                error_types={
+                                    index: error_type
+                                    for index, error_type in send_summary.error_types.items()
+                                    if 0 <= index < len(batch_meta)
+                                    and batch_meta[index].get("qq_attempted", False)
+                                },
+                            )
+                            stats_summary = QQSendSummary(
+                                acked_batch_indexes=tuple(sorted(acked_indexes)),
+                                failed_batch_indexes=removable_summary.failed_batch_indexes,
+                                deferred_batch_indexes=removable_summary.deferred_batch_indexes,
+                                error_types=removable_summary.error_types,
+                            )
+                        else:
+                            removable_summary = send_summary
+                            stats_summary = send_summary
+
+                        qq_acked_indexes = set(
+                            send_summary.acked_batch_indexes
+                        ) - set(
+                            getattr(send_summary, "synthetic_ack_batch_indexes", ())
+                        )
+                        if delivery_feedback_available:
+                            telegram_acked_indexes = set(
+                                getattr(
+                                    send_summary,
+                                    "telegram_acked_batch_indexes",
+                                    (),
+                                )
+                            )
+                            acknowledged_indexes = {
+                                index
+                                for index, meta in enumerate(batch_meta)
+                                if (meta.get("target_sessions") or tg_target)
+                                and (
+                                    not meta.get("target_sessions")
+                                    or index in qq_acked_indexes
+                                )
+                                and (
+                                    not tg_target
+                                    or index in telegram_acked_indexes
+                                )
+                            }
+                            acknowledged_candidates = _batch_index_keys(
+                                batch_meta,
+                                acknowledged_indexes,
+                            )
+                        else:
+                            acknowledged_candidates = _batch_index_keys(
+                                batch_meta,
+                                qq_acked_indexes,
+                            )
+                        failed_candidates = _batch_index_keys(
+                            batch_meta,
+                            removable_summary.failed_batch_indexes,
+                        )
+                        deferred_candidates = _batch_index_keys(
+                            batch_meta,
+                            removable_summary.deferred_batch_indexes,
+                        )
+
+                        for index in removable_summary.failed_batch_indexes:
+                            meta = batch_meta[index]
+                            self.storage.mark_pending_retry(
+                                meta["channel"],
+                                meta["ids"],
+                                error_type=removable_summary.error_types.get(
+                                    index, "send_failed"
+                                ),
+                                target_session=meta.get("target_session", ""),
+                                base_delay=global_cfg.get(
+                                    "pending_retry_base_delay_sec", 60
+                                ),
+                                max_delay=global_cfg.get(
+                                    "pending_retry_max_delay_sec", 1800
+                                ),
+                                attempted_at=attempted_at,
+                            )
+
+                        for index in removable_summary.deferred_batch_indexes:
+                            meta = batch_meta[index]
+                            self.storage.mark_pending_retry(
+                                meta["channel"],
+                                meta["ids"],
+                                error_type=removable_summary.error_types.get(
+                                    index, "deferred"
+                                ),
+                                target_session=meta.get("target_session", ""),
+                                base_delay=global_cfg.get(
+                                    "pending_retry_base_delay_sec", 60
+                                ),
+                                max_delay=global_cfg.get(
+                                    "pending_retry_max_delay_sec", 1800
+                                ),
+                                attempted_at=attempted_at,
+                            )
+
+                        for channel, ids in refetch_miss_retained_by_channel.items():
+                            reset_refetch_miss_retry_state(channel, ids)
+                            self.storage.mark_pending_retry(
+                                channel,
+                                ids,
+                                error_type="refetch_miss",
+                                target_session="",
+                                base_delay=global_cfg.get(
+                                    "pending_retry_base_delay_sec", 60
+                                ),
+                                max_delay=global_cfg.get(
+                                    "pending_retry_max_delay_sec", 1800
+                                ),
+                                attempted_at=refetch_miss_attempted_at,
+                            )
+
+                        for channel, ids in refetch_miss_cleaned_by_channel.items():
+                            self.storage.remove_ids_from_pending(channel, ids)
+
+                        for index in removable_summary.acked_batch_indexes:
+                            meta = batch_meta[index]
+                            self.storage.clear_pending_retry(meta["channel"], meta["ids"])
+
+                        self._mark_completed_qq_targets(batch_meta, send_summary)
+
+                        acked_count = sum(
+                            len(batch_meta[index]["ids"])
+                            for index in stats_summary.acked_batch_indexes
                             if 0 <= index < len(batch_meta)
-                        }
-                        attempted_indexes = {
-                            index
-                            for index, meta in enumerate(batch_meta)
-                            if meta.get("qq_attempted", False)
-                        }
-                        removable_indexes = acked_indexes | (
-                            set(range(len(batch_meta))) - attempted_indexes
                         )
-                        removable_summary = QQSendSummary(
-                            acked_batch_indexes=tuple(sorted(removable_indexes)),
-                            failed_batch_indexes=tuple(
-                                index
-                                for index in send_summary.failed_batch_indexes
-                                if 0 <= index < len(batch_meta)
-                                and batch_meta[index].get("qq_attempted", False)
-                            ),
-                            deferred_batch_indexes=tuple(
-                                index
-                                for index in send_summary.deferred_batch_indexes
-                                if 0 <= index < len(batch_meta)
-                                and batch_meta[index].get("qq_attempted", False)
-                            ),
-                            error_types={
-                                index: error_type
-                                for index, error_type in send_summary.error_types.items()
-                                if 0 <= index < len(batch_meta)
-                                and batch_meta[index].get("qq_attempted", False)
-                            },
+                        failed_count = sum(
+                            len(batch_meta[index]["ids"])
+                            for index in stats_summary.failed_batch_indexes
+                            if 0 <= index < len(batch_meta)
                         )
-                        stats_summary = QQSendSummary(
-                            acked_batch_indexes=tuple(sorted(acked_indexes)),
-                            failed_batch_indexes=removable_summary.failed_batch_indexes,
-                            deferred_batch_indexes=removable_summary.deferred_batch_indexes,
-                            error_types=removable_summary.error_types,
+                        deferred_count = sum(
+                            len(batch_meta[index]["ids"])
+                            for index in stats_summary.deferred_batch_indexes
+                            if 0 <= index < len(batch_meta)
+                        )
+                        self.stats["acked_messages"] += acked_count
+                        self.stats["failed_messages"] += failed_count
+                        self.stats["deferred_messages"] += deferred_count
+
+                        self._remove_dispatched_batches(batch_meta, removable_summary)
+                        remaining_keys = _pending_item_keys(self.storage.get_all_pending())
+                        report.acknowledged.update(acknowledged_candidates - remaining_keys)
+                        report.failed_retained.update(failed_candidates & remaining_keys)
+                        report.deferred_retained.update(
+                            deferred_candidates & remaining_keys
+                        )
+                        report.removed_without_ack.update(
+                            selected_send_keys
+                            - remaining_keys
+                            - report.acknowledged
+                            - report.failed_retained
+                            - report.deferred_retained
                         )
                     else:
-                        removable_summary = send_summary
-                        stats_summary = send_summary
-
-                    qq_acked_indexes = set(
-                        send_summary.acked_batch_indexes
-                    ) - set(
-                        getattr(send_summary, "synthetic_ack_batch_indexes", ())
-                    )
-                    if delivery_feedback_available:
-                        telegram_acked_indexes = set(
-                            getattr(
-                                send_summary,
-                                "telegram_acked_batch_indexes",
-                                (),
-                            )
-                        )
-                        acknowledged_indexes = {
-                            index
-                            for index, meta in enumerate(batch_meta)
-                            if (meta.get("target_sessions") or tg_target)
-                            and (
-                                not meta.get("target_sessions")
-                                or index in qq_acked_indexes
-                            )
-                            and (
-                                not tg_target
-                                or index in telegram_acked_indexes
-                            )
-                        }
-                        acknowledged_candidates = _batch_index_keys(
-                            batch_meta,
-                            acknowledged_indexes,
-                        )
-                    else:
-                        acknowledged_candidates = _batch_index_keys(
-                            batch_meta,
-                            qq_acked_indexes,
-                        )
-                    failed_candidates = _batch_index_keys(
-                        batch_meta,
-                        removable_summary.failed_batch_indexes,
-                    )
-                    deferred_candidates = _batch_index_keys(
-                        batch_meta,
-                        removable_summary.deferred_batch_indexes,
-                    )
-
-                    for index in removable_summary.failed_batch_indexes:
-                        meta = batch_meta[index]
-                        self.storage.mark_pending_retry(
-                            meta["channel"],
-                            meta["ids"],
-                            error_type=removable_summary.error_types.get(
-                                index, "send_failed"
-                            ),
-                            target_session=meta.get("target_session", ""),
-                            base_delay=global_cfg.get(
-                                "pending_retry_base_delay_sec", 60
-                            ),
-                            max_delay=global_cfg.get(
-                                "pending_retry_max_delay_sec", 1800
-                            ),
-                            attempted_at=attempted_at,
-                        )
-
-                    for index in removable_summary.deferred_batch_indexes:
-                        meta = batch_meta[index]
-                        self.storage.mark_pending_retry(
-                            meta["channel"],
-                            meta["ids"],
-                            error_type=removable_summary.error_types.get(
-                                index, "deferred"
-                            ),
-                            target_session=meta.get("target_session", ""),
-                            base_delay=global_cfg.get(
-                                "pending_retry_base_delay_sec", 60
-                            ),
-                            max_delay=global_cfg.get(
-                                "pending_retry_max_delay_sec", 1800
-                            ),
-                            attempted_at=attempted_at,
-                        )
-
-                    for channel, ids in refetch_miss_retained_by_channel.items():
-                        reset_refetch_miss_retry_state(channel, ids)
-                        self.storage.mark_pending_retry(
-                            channel,
-                            ids,
-                            error_type="refetch_miss",
-                            target_session="",
-                            base_delay=global_cfg.get(
-                                "pending_retry_base_delay_sec", 60
-                            ),
-                            max_delay=global_cfg.get(
-                                "pending_retry_max_delay_sec", 1800
-                            ),
-                            attempted_at=refetch_miss_attempted_at,
-                        )
-
-                    for channel, ids in refetch_miss_cleaned_by_channel.items():
+                        acked_count = 0
+                        failed_count = 0
+                        deferred_count = 0
+                    for channel, ids in filtered_fetched_by_channel.items():
                         self.storage.remove_ids_from_pending(channel, ids)
 
-                    for index in removable_summary.acked_batch_indexes:
-                        meta = batch_meta[index]
-                        self.storage.clear_pending_retry(meta["channel"], meta["ids"])
-
-                    self._mark_completed_qq_targets(batch_meta, send_summary)
-
-                    acked_count = sum(
-                        len(batch_meta[index]["ids"])
-                        for index in stats_summary.acked_batch_indexes
-                        if 0 <= index < len(batch_meta)
-                    )
-                    failed_count = sum(
-                        len(batch_meta[index]["ids"])
-                        for index in stats_summary.failed_batch_indexes
-                        if 0 <= index < len(batch_meta)
-                    )
-                    deferred_count = sum(
-                        len(batch_meta[index]["ids"])
-                        for index in stats_summary.deferred_batch_indexes
-                        if 0 <= index < len(batch_meta)
-                    )
-                    self.stats["acked_messages"] += acked_count
-                    self.stats["failed_messages"] += failed_count
-                    self.stats["deferred_messages"] += deferred_count
-
-                    self._remove_dispatched_batches(batch_meta, removable_summary)
-                    remaining_keys = _pending_item_keys(self.storage.get_all_pending())
-                    report.acknowledged.update(acknowledged_candidates - remaining_keys)
-                    report.failed_retained.update(failed_candidates & remaining_keys)
-                    report.deferred_retained.update(
-                        deferred_candidates & remaining_keys
-                    )
-                    report.removed_without_ack.update(
-                        selected_send_keys
-                        - remaining_keys
-                        - report.acknowledged
-                        - report.failed_retained
-                        - report.deferred_retained
-                    )
-                else:
-                    acked_count = 0
-                    failed_count = 0
-                    deferred_count = 0
-                for channel, ids in filtered_fetched_by_channel.items():
-                    self.storage.remove_ids_from_pending(channel, ids)
-
-                if all_processed_meta:
-                    processed_count = len(all_processed_meta)
-                    skipped_count = processed_count - attempted_send_count
-                    if effective_strict_ack:
-                        msg = f"[Send] 处理完成: 尝试 {attempted_send_count}"
-                    else:
-                        msg = f"[Send] 处理完成: 成功 {attempted_send_count}"
-                    if skipped_count > 0:
-                        msg += f" | 跳过 {skipped_count}"
-                    new_all_pending = self.storage.get_all_pending()
-                    msg += f" | 剩余队列: {len(new_all_pending)}"
-                    logger.info(msg)
-                    logger.info(
-                        f"[Send] 本轮完成: ACK {acked_count} | 失败保留 {failed_count} | 延后重试 {deferred_count} | 剩余队列 {len(new_all_pending)}"
-                    )
+                    if all_processed_meta:
+                        processed_count = len(all_processed_meta)
+                        skipped_count = processed_count - attempted_send_count
+                        if effective_strict_ack:
+                            msg = f"[Send] 处理完成: 尝试 {attempted_send_count}"
+                        else:
+                            msg = f"[Send] 处理完成: 成功 {attempted_send_count}"
+                        if skipped_count > 0:
+                            msg += f" | 跳过 {skipped_count}"
+                        new_all_pending = self.storage.get_all_pending()
+                        msg += f" | 剩余队列: {len(new_all_pending)}"
+                        logger.info(msg)
+                        logger.info(
+                            f"[Send] 本轮完成: ACK {acked_count} | 失败保留 {failed_count} | 延后重试 {deferred_count} | 剩余队列 {len(new_all_pending)}"
+                        )
 
             remaining_pending = self.storage.get_all_pending()
             remaining_keys = _pending_item_keys(remaining_pending)
@@ -2191,7 +2826,12 @@ class Forwarder:
                 len(remaining_pending),
             )
 
-    async def _send_sorted_messages_in_batches(self, batches_with_channel: list[tuple]):
+    async def _send_sorted_messages_in_batches(
+        self,
+        batches_with_channel: list[tuple],
+        *,
+        effective_config_cache: dict[str, dict] | None = None,
+    ):
         """
         按频道分组后，依次执行 QQ 和 Telegram 转发，并进行成功/失败统计
 
@@ -2200,6 +2840,18 @@ class Forwarder:
         """
         async with self._global_send_lock:
             clear_generation = self._queue_clear_generation
+            config_cache = (
+                effective_config_cache
+                if effective_config_cache is not None
+                else {}
+            )
+
+            def get_effective_config(channel_name: str) -> dict:
+                if channel_name not in config_cache:
+                    config_cache[channel_name] = self._get_effective_config(
+                        channel_name
+                    )
+                return config_cache[channel_name]
 
             def should_abort_send() -> bool:
                 if self._stopping:
@@ -2276,7 +2928,7 @@ class Forwarder:
                 pending_items_by_key[(item["channel"], item["id"])].append(item)
 
             for batch_index, (msgs, src_channel) in enumerate(batches_with_channel):
-                effective_cfg = self._get_effective_config(src_channel)
+                effective_cfg = get_effective_config(src_channel)
                 target_sessions = self._normalize_target_list(
                     effective_cfg["effective_target_qq_sessions"]
                 )
@@ -2323,7 +2975,7 @@ class Forwarder:
                     if should_abort_send():
                         close_exclusive_tasks()
                         return finish(qq_summary)
-                    effective_cfg = self._get_effective_config(src_channel)
+                    effective_cfg = get_effective_config(src_channel)
                     target_sessions = effective_cfg["effective_target_qq_sessions"]
                     if not target_sessions:
                         continue
@@ -2396,7 +3048,7 @@ class Forwarder:
 
                     first_channel = involved_list[0]
                     display_name = await self._get_display_name(first_channel)
-                    effective_cfg = self._get_effective_config(first_channel)
+                    effective_cfg = get_effective_config(first_channel)
                     if should_abort_send():
                         return finish(qq_summary)
 
@@ -2423,7 +3075,7 @@ class Forwarder:
                             continue
 
                         display_name = await self._get_display_name(src_channel)
-                        effective_cfg = self._get_effective_config(src_channel)
+                        effective_cfg = get_effective_config(src_channel)
                         if should_abort_send():
                             return finish(qq_summary)
                         channel_summary = await send_qq(
@@ -2444,7 +3096,7 @@ class Forwarder:
                 for src_channel, msg_groups in qq_send_groups.items():
                     if should_abort_send():
                         return finish(qq_summary)
-                    effective_cfg = self._get_effective_config(src_channel)
+                    effective_cfg = get_effective_config(src_channel)
                     target_sessions = effective_cfg["effective_target_qq_sessions"]
                     if not target_sessions:
                         continue
@@ -2524,7 +3176,7 @@ class Forwarder:
                         telegram_acked_indexes.append(batch_index)
                         continue
                     try:
-                        effective_cfg = self._get_effective_config(src_channel)
+                        effective_cfg = get_effective_config(src_channel)
                         attempted_indexes.append(batch_index)
                         await self.tg_sender.send(
                             batches=[msgs],
@@ -2677,6 +3329,130 @@ class Forwarder:
         if recall_registry is not None:
             await recall_registry.close()
 
+    def _record_channel_fetch_success(self, channel_name: str) -> None:
+        now = time.time()
+        flood_waits = getattr(self, "_channel_flood_wait_until", None)
+        if not isinstance(flood_waits, dict):
+            flood_waits = {}
+            self._channel_flood_wait_until = flood_waits
+        flood_waits.pop(channel_name, None)
+        health = getattr(self, "_channel_health", None)
+        if not isinstance(health, dict):
+            health = {}
+            self._channel_health = health
+        health[channel_name] = {
+            "status": "ok",
+            "last_checked_at": now,
+            "last_success_at": now,
+            "last_error": "",
+            "flood_wait_until": 0.0,
+        }
+
+    def _record_channel_fetch_flood_wait(
+        self, channel_name: str, wait_seconds: int
+    ) -> float:
+        now = time.time()
+        wait_until = now + wait_seconds
+        flood_waits = getattr(self, "_channel_flood_wait_until", None)
+        if not isinstance(flood_waits, dict):
+            flood_waits = {}
+            self._channel_flood_wait_until = flood_waits
+        flood_waits[channel_name] = wait_until
+        health = getattr(self, "_channel_health", None)
+        if not isinstance(health, dict):
+            health = {}
+            self._channel_health = health
+        previous = health.get(channel_name, {})
+        health[channel_name] = {
+            "status": "flood_wait",
+            "last_checked_at": now,
+            "last_success_at": previous.get("last_success_at"),
+            "last_error": f"FloodWait ({wait_seconds}s)",
+            "flood_wait_until": wait_until,
+        }
+        return wait_until
+
+    def _record_channel_fetch_error(
+        self, channel_name: str, error: Exception
+    ) -> None:
+        now = time.time()
+        health = getattr(self, "_channel_health", None)
+        if not isinstance(health, dict):
+            health = {}
+            self._channel_health = health
+        previous = health.get(channel_name, {})
+        health[channel_name] = {
+            "status": "error",
+            "last_checked_at": now,
+            "last_success_at": previous.get("last_success_at"),
+            "last_error": str(error)[:200],
+            "flood_wait_until": 0.0,
+        }
+
+    def get_channel_health_snapshot(
+        self, now: float | None = None
+    ) -> dict[str, dict]:
+        """Return a read-only snapshot of per-channel fetch health."""
+        current = time.time() if now is None else float(now)
+        health = getattr(self, "_channel_health", {})
+        flood_waits = getattr(self, "_channel_flood_wait_until", {})
+        if not isinstance(health, dict):
+            health = {}
+        if not isinstance(flood_waits, dict):
+            flood_waits = {}
+        snapshot: dict[str, dict] = {}
+        for channel_name, raw_entry in health.items():
+            entry = dict(raw_entry)
+            status = entry.get("status", "idle")
+            flood_until = float(
+                entry.get("flood_wait_until", 0.0)
+                or flood_waits.get(channel_name, 0.0)
+                or 0.0
+            )
+            remaining = max(0.0, flood_until - current)
+            if status == "flood_wait" and remaining <= 0:
+                status = (
+                    "ok" if entry.get("last_success_at") else "idle"
+                )
+                entry["flood_wait_until"] = 0.0
+                remaining = 0.0
+            elif status == "flood_wait":
+                entry["flood_wait_until"] = flood_until
+            else:
+                remaining = 0.0
+                entry["flood_wait_until"] = 0.0
+            entry["status"] = status
+            entry.setdefault("last_checked_at", 0.0)
+            entry.setdefault("last_success_at", None)
+            entry.setdefault("last_error", "")
+            entry.setdefault("flood_wait_until", 0.0)
+            entry["flood_wait_remaining_sec"] = remaining
+            snapshot[channel_name] = entry
+        for channel_name, raw_until in flood_waits.items():
+            if channel_name in snapshot:
+                continue
+            flood_until = float(raw_until or 0.0)
+            remaining = max(0.0, flood_until - current)
+            if remaining <= 0:
+                snapshot[channel_name] = {
+                    "status": "idle",
+                    "last_checked_at": 0.0,
+                    "last_success_at": None,
+                    "last_error": "",
+                    "flood_wait_until": 0.0,
+                    "flood_wait_remaining_sec": 0.0,
+                }
+            else:
+                snapshot[channel_name] = {
+                    "status": "flood_wait",
+                    "last_checked_at": 0.0,
+                    "last_success_at": None,
+                    "last_error": "",
+                    "flood_wait_until": flood_until,
+                    "flood_wait_remaining_sec": remaining,
+                }
+        return snapshot
+
     async def _fetch_channel_messages(
         self,
         channel_name: str,
@@ -2741,6 +3517,7 @@ class Forwarder:
                         logger.info(
                             f"[Fetch] {channel_name}: 首次运行且无冷启动设置，初始化 ID -> {msgs[0].id}"
                         )
+                    self._record_channel_fetch_success(channel_name)
                     return []
             else:
                 # 2. 正常增量抓取
@@ -2786,9 +3563,21 @@ class Forwarder:
 
                 new_messages.append(message)
 
+            self._record_channel_fetch_success(channel_name)
             return new_messages
 
         except Exception as e:
+            wait_seconds = _extract_flood_wait_seconds(e)
+            if wait_seconds is not None:
+                wait_until = self._record_channel_fetch_flood_wait(
+                    channel_name, wait_seconds
+                )
+                logger.warning(
+                    f"[Fetch] {channel_name}: 触发 FloodWait，冷却 {wait_seconds}s "
+                    f"(until={wait_until:.0f})"
+                )
+                return []
+
             error_msg = str(e)
             if (
                 not _retried
@@ -2804,6 +3593,7 @@ class Forwarder:
                 logger.error(
                     "[Fetch] Telethon 数据库文件损坏 (malformed)。建议重载插件。"
                 )
+            self._record_channel_fetch_error(channel_name, e)
             logger.error(f"[Fetch] {channel_name}: 访问失败 - {e}")
             return []
 

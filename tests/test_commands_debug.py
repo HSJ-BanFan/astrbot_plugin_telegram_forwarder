@@ -467,3 +467,285 @@ class TestPluginCommandsClearQueue:
 
         assert results == ["❌ 频道 @demo 的配置缺少 channel_username，无法清空队列。"]
         storage.get_channel_data.assert_not_called()
+
+
+class TestObservabilityCommands:
+    @pytest.mark.asyncio
+    async def test_show_status_reports_health_circuit_and_retrying_alerts(self):
+        commands = make_commands(qq_sender=FakeQQSender())
+        commands.forwarder.client_wrapper = SimpleNamespace(
+            client=object(),
+            is_authorized=lambda: True,
+            is_connected=lambda: True,
+        )
+        commands.forwarder.stats = {
+            "forward_attempts": 3,
+            "forward_success": 2,
+            "forward_failed": 1,
+            "last_reset": "2026-01-01 00:00:00",
+        }
+        commands.forwarder.storage = SimpleNamespace(
+            get_all_pending=MagicMock(
+                return_value=[
+                    {
+                        "channel": "demo",
+                        "id": 1,
+                        "retry_count": 2,
+                        "last_error_type": "timeout",
+                    },
+                    {"channel": "demo", "id": 2, "retry_count": 0},
+                ]
+            )
+        )
+        commands.forwarder.get_channel_health_snapshot = lambda: {
+            "demo": {"status": "error", "last_error": "fetch exploded"},
+            "slowchan": {
+                "status": "flood_wait",
+                "flood_wait_remaining_sec": 12.0,
+                "last_error": "FloodWait (12s)",
+            },
+            "healthy": {"status": "ok"},
+        }
+        commands.forwarder.qq_sender.get_target_circuit_snapshot = lambda: {
+            "aiocqhttp:GroupMessage:1": {
+                "is_open": True,
+                "remaining_sec": 45.0,
+                "consecutive_failures": 3,
+            },
+            "aiocqhttp:GroupMessage:2": {
+                "is_open": False,
+                "remaining_sec": 0.0,
+                "consecutive_failures": 1,
+            },
+        }
+        commands.config["source_channels"] = [{"channel_username": "demo"}]
+
+        results = [result async for result in commands.show_status(make_event())]
+        output = "\n".join(results)
+
+        assert "重试中 1 条" in output
+        assert "• 频道健康告警：" in output
+        assert "fetch exploded" in output
+        assert "FloodWait 冷却中，剩余 12s" in output
+        assert "healthy" not in output
+        assert "• QQ 目标熔断：" in output
+        assert "aiocqhttp:GroupMessage:1: 剩余 45s" in output
+        assert "aiocqhttp:GroupMessage:2" not in output
+
+    @pytest.mark.asyncio
+    async def test_show_queue_lists_retrying_items(self):
+        commands = make_commands(qq_sender=FakeQQSender())
+        commands.forwarder.storage = SimpleNamespace(
+            get_all_pending=MagicMock(
+                return_value=[
+                    {
+                        "channel": "demo",
+                        "id": 7,
+                        "time": 100.0,
+                        "retry_count": 2,
+                        "last_error_type": "timeout",
+                    },
+                    {
+                        "channel": "demo",
+                        "id": 8,
+                        "time": 200.0,
+                        "retry_count": 0,
+                        "last_error_type": "",
+                    },
+                ]
+            )
+        )
+
+        results = [result async for result in commands.show_queue(make_event())]
+        output = "\n".join(results)
+
+        assert "#7" in output
+        assert "重试 2 次" in output
+        assert "原因: timeout" in output
+        assert "#8" not in output
+
+    @pytest.mark.asyncio
+    async def test_reset_circuit_command_resets_all_and_single(self):
+        commands = make_commands(qq_sender=FakeQQSender())
+        commands.forwarder.qq_sender.reset_target_circuit = MagicMock(
+            side_effect=[2, 1, 0]
+        )
+
+        all_results = [
+            result async for result in commands.reset_circuit(make_event(), "all")
+        ]
+        single_results = [
+            result
+            async for result in commands.reset_circuit(
+                make_event(), "aiocqhttp:GroupMessage:1"
+            )
+        ]
+        none_results = [
+            result async for result in commands.reset_circuit(make_event(), None)
+        ]
+
+        reset_calls = commands.forwarder.qq_sender.reset_target_circuit.call_args_list
+        assert [item.args for item in reset_calls] == [
+            (None,),
+            ("aiocqhttp:GroupMessage:1",),
+            (None,),
+        ]
+        assert "清除 2 个" in all_results[0]
+        assert "aiocqhttp:GroupMessage:1" in single_results[0]
+        assert "清除 1 个" in single_results[0]
+        assert "清除 0 个" in none_results[0]
+
+    @pytest.mark.asyncio
+    async def test_retry_command_parses_scope_and_rejects_bad_msg_id(self):
+        commands = make_commands(qq_sender=FakeQQSender())
+        commands.forwarder.retry_pending_items = MagicMock(return_value=3)
+
+        results = [
+            result async for result in commands.retry_pending(make_event(), "demo 7")
+        ]
+
+        commands.forwarder.retry_pending_items.assert_called_once_with("demo", 7)
+        assert "共更新 3 条消息" in results[0]
+
+        all_results = [
+            result async for result in commands.retry_pending(make_event(), "")
+        ]
+        commands.forwarder.retry_pending_items.assert_called_with(None, None)
+        assert "全部频道" in all_results[0]
+
+        commands.forwarder.retry_pending_items.reset_mock()
+        bad_results = [
+            result async for result in commands.retry_pending(make_event(), "demo abc")
+        ]
+        assert "消息 ID 必须是正整数" in bad_results[0]
+        commands.forwarder.retry_pending_items.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_dryrun_command_formats_summary_and_decisions(self):
+        commands = make_commands(qq_sender=FakeQQSender())
+        commands.forwarder.dry_run_channel = AsyncMock(
+            return_value={
+                "channel": "demo",
+                "effective_targets": {
+                    "qq": ["aiocqhttp:GroupMessage:1"],
+                    "telegram": "@tgdest",
+                },
+                "album_merge": True,
+                "visual_filters_note": "已启用视觉相关过滤（AI 内容过滤）",
+                "summary": {
+                    "total": 2,
+                    "would_forward": 1,
+                    "would_filter": 1,
+                    "monitored_hits": 1,
+                },
+                "items": [
+                    {
+                        "id": 1,
+                        "type": "文字",
+                        "text_preview": "紧急通知",
+                        "decision": "forward",
+                        "reason": "",
+                        "monitored": True,
+                    },
+                    {
+                        "id": 2,
+                        "type": "图片",
+                        "text_preview": "广告",
+                        "decision": "filtered",
+                        "reason": "命中文本过滤规则",
+                        "monitored": False,
+                    },
+                ],
+            }
+        )
+
+        results = [
+            result async for result in commands.dry_run(make_event(), "demo 5")
+        ]
+        output = "\n".join(results)
+
+        commands.forwarder.dry_run_channel.assert_awaited_once_with("demo", limit=5)
+        assert "🧪 规则试跑预览：demo" in output
+        assert "✅ 转发 #1" in output
+        assert "⚡ 监听命中" in output
+        assert "🚫 过滤 (命中文本过滤规则)" in output
+        assert "已启用视觉相关过滤" in output
+
+        usage = [result async for result in commands.dry_run(make_event(), "")]
+        assert "用法：/tg dryrun" in usage[0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "key,value",
+        [
+            ("channel_fetch_concurrency", 16),
+            ("media_download_concurrency", 8),
+            ("qq_target_send_concurrency", 1),
+        ],
+    )
+    async def test_set_global_concurrency_fields(self, key, value):
+        commands = make_commands(qq_sender=FakeQQSender())
+        commands.config["forward_config"] = {}
+        commands.context._star_manager.reload = AsyncMock(return_value=(True, None))
+
+        results = [
+            result
+            async for result in commands.set_config(
+                make_event(), f"global {key} {value}"
+            )
+        ]
+
+        assert commands.config["forward_config"][key] == value
+        assert key in results[0]
+        commands.config.save_config.assert_called_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "key,value",
+        [
+            ("channel_fetch_concurrency", 17),
+            ("channel_fetch_concurrency", 0),
+            ("media_download_concurrency", 9),
+            ("qq_target_send_concurrency", 9),
+        ],
+    )
+    async def test_set_global_concurrency_rejects_out_of_range(self, key, value):
+        commands = make_commands(qq_sender=FakeQQSender())
+        commands.config["forward_config"] = {}
+        commands.context._star_manager.reload = AsyncMock(return_value=(True, None))
+
+        results = [
+            result
+            async for result in commands.set_config(
+                make_event(), f"global {key} {value}"
+            )
+        ]
+
+        assert "❌ 值格式错误" in results[0]
+        assert key not in commands.config["forward_config"]
+        commands.config.save_config.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_get_global_and_help_show_concurrency_and_new_commands(self):
+        commands = make_commands(qq_sender=FakeQQSender())
+        commands.config["forward_config"] = {}
+
+        config_results = [
+            result async for result in commands.get_config(make_event(), "global")
+        ]
+        config_output = "\n".join(config_results)
+        help_results = [
+            result async for result in commands.show_help(make_event())
+        ]
+        help_output = "\n".join(help_results)
+
+        for key, default in (
+            ("channel_fetch_concurrency", 4),
+            ("media_download_concurrency", 3),
+            ("qq_target_send_concurrency", 3),
+        ):
+            assert key in config_output
+            assert f": {default}" in config_output
+        assert "/tg resetcircuit" in help_output
+        assert "/tg retry" in help_output
+        assert "/tg dryrun" in help_output

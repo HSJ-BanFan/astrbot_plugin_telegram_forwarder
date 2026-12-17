@@ -205,3 +205,48 @@ def test_retired_channel_strategy_is_not_registered_or_applied():
     assert merger.merge_messages(messages) == messages
     assert merger.find_defer_from_index("example", messages) is None
     assert all(not hasattr(message, "_merge_group_id") for _, message in messages)
+
+
+def test_defer_finder_skips_tail_checks_until_single_message_defers():
+    module = load_merger_module()
+    merger = module.MessageMerger({})
+
+    class CountingDeferRule:
+        def __init__(self, name: str, *, pass_tail: bool):
+            self.name = name
+            self.pass_tail = pass_tail
+            self.calls = []
+
+        def can_merge(self, _channel_name, _first, _second):
+            return False
+
+        def get_group_key(self, _message):
+            return None
+
+        def apply_merge_marker(self, _messages, _group_key):
+            return None
+
+        def find_defer_from_index(self, messages, _channel_name, now=None):
+            self.calls.append((messages[0][1].text, len(messages)))
+            if messages[0][1].text != "start":
+                return None
+            if len(messages) == 1:
+                return 0
+            return 0 if self.pass_tail else None
+
+    first_rule = CountingDeferRule("first", pass_tail=False)
+    second_rule = CountingDeferRule("second", pass_tail=True)
+    merger.merge_rules["example"] = [first_rule, second_rule]
+    messages = messages_from_texts("payload", "start", "tail")
+
+    assert merger.find_defer_from_index("example", messages) == 1
+    assert first_rule.calls == [
+        ("payload", 1),
+        ("start", 1),
+        ("start", 2),
+    ]
+    assert second_rule.calls == [
+        ("payload", 1),
+        ("start", 1),
+        ("start", 2),
+    ]

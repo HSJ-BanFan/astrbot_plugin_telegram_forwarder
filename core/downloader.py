@@ -1,5 +1,6 @@
 import asyncio
 import time
+import uuid
 from io import BytesIO
 from pathlib import Path
 
@@ -34,6 +35,73 @@ class MediaDownloader:
         self.retry_delay_sec = max(0.0, float(retry_delay_sec))
         self.cache_retention_seconds = max(0.0, float(cache_retention_seconds))
         self._last_cache_cleanup_at = 0.0
+        self._prefetched_images: dict[tuple[int, object], bytes] = {}
+
+    @staticmethod
+    def _prefetched_image_key(msg: Message) -> tuple[int, object]:
+        return (id(msg), getattr(msg, "id", None))
+
+    def register_prefetched_image(
+        self, msg: Message, image_bytes: bytes | None
+    ) -> None:
+        """记住本轮已下载的图片字节，供 QQ 媒体落盘复用。"""
+        if image_bytes:
+            self._prefetched_images[self._prefetched_image_key(msg)] = bytes(
+                image_bytes
+            )
+
+    def clear_prefetched_images(self) -> None:
+        """清空本轮图片字节缓存。"""
+        self._prefetched_images.clear()
+
+    @staticmethod
+    def _prefetched_image_extension(msg: Message, image_bytes: bytes) -> str:
+        if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            return ".png"
+        if image_bytes.startswith((b"GIF87a", b"GIF89a")):
+            return ".gif"
+        if (
+            len(image_bytes) >= 12
+            and image_bytes.startswith(b"RIFF")
+            and image_bytes[8:12] == b"WEBP"
+        ):
+            return ".webp"
+        if image_bytes.startswith(b"\xff\xd8\xff"):
+            return ".jpg"
+
+        raw_ext = str(
+            getattr(getattr(msg, "file", None), "ext", "") or ""
+        ).strip().lower()
+        if raw_ext.startswith("."):
+            ext = raw_ext
+        elif raw_ext:
+            ext = f".{raw_ext}"
+        else:
+            ext = ".jpg"
+        if len(ext) > 10 or not ext[1:].isalnum():
+            return ".jpg"
+        return ext
+
+    def _materialize_prefetched_image(
+        self, msg: Message, image_bytes: bytes
+    ) -> str | None:
+        msg_id = getattr(msg, "id", "unknown")
+        suffix = self._prefetched_image_extension(msg, image_bytes)
+        path = self.download_cache_dir / (
+            f"prefetched_{msg_id}_{uuid.uuid4().hex}{suffix}"
+        )
+        try:
+            path.write_bytes(image_bytes)
+            return str(path)
+        except OSError as exc:
+            logger.warning(
+                f"[Downloader] 写入预取图片失败 {path}: {exc}"
+            )
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
 
     def _cache_dir_is_safe(self) -> bool:
         """Ensure the dedicated cache root is a real directory, not a link."""
@@ -109,11 +177,14 @@ class MediaDownloader:
         extra_steps = file_size // (10 * 1024 * 1024)
         return min(300.0, 30.0 + extra_steps * 30.0)
 
-    async def contains_qr_code(self, msg: Message) -> bool:
+    async def contains_qr_code(
+        self, msg: Message, image_bytes: bytes | None = None
+    ) -> bool:
         """Check whether a Telegram photo contains a QR code.
 
         Args:
             msg: Telegram message whose photo should be inspected.
+            image_bytes: Optional already-downloaded image bytes to reuse.
 
         Returns:
             True when a QR code is detected. Non-photo messages, empty downloads,
@@ -126,7 +197,8 @@ class MediaDownloader:
             return False
 
         try:
-            image_bytes = await self.client.download_media(msg, file=bytes)
+            if image_bytes is None:
+                image_bytes = await self.client.download_media(msg, file=bytes)
             if not image_bytes:
                 return False
 
@@ -162,7 +234,15 @@ class MediaDownloader:
         """
         local_files = []
 
-        if not msg.media:
+        prefetched_key = self._prefetched_image_key(msg)
+        mime_type = str(
+            getattr(getattr(msg, "file", None), "mime_type", "") or ""
+        )
+        is_prefetched_image = bool(msg.photo) or mime_type.startswith("image/")
+        has_prefetched_image = (
+            is_prefetched_image and prefetched_key in self._prefetched_images
+        )
+        if not msg.media and not has_prefetched_image:
             return local_files
 
         # 跳过动画贴纸 (.tgs) 和自定义动图表情 — QQ 无法显示
@@ -179,6 +259,12 @@ class MediaDownloader:
             )
         ):
             return local_files
+
+        prefetched_image = (
+            self._prefetched_images.get(prefetched_key)
+            if is_prefetched_image
+            else None
+        )
 
         # 检查大小限制 (图片除外)
         is_photo = bool(msg.photo)
@@ -230,6 +316,17 @@ class MediaDownloader:
                 )
                 return local_files
             self._cleanup_stale_files_if_due()
+
+            if prefetched_image:
+                prefetched_path = self._materialize_prefetched_image(
+                    msg, prefetched_image
+                )
+                if prefetched_path:
+                    self._prefetched_images.pop(prefetched_key, None)
+                    logger.debug(
+                        f"[Downloader] 消息 {msg.id} 复用本轮已下载图片字节: {prefetched_path}"
+                    )
+                    return [prefetched_path]
 
             def progress_callback(current, total):
                 if total > 0:

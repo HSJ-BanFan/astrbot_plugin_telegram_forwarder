@@ -29,6 +29,7 @@ from telethon.errors import (
 )
 from telethon.sessions import StringSession
 
+from ..common.text_tools import normalize_telegram_channel_name
 from .client import TelegramClientWrapper
 from .qq_group_cache import QQGroupCache
 from .send_report import CheckUpdatesReport, RuntimeSendReport
@@ -70,6 +71,11 @@ WEB_REQUEST_LABELS = {
     ("POST", "/api/runtime/pause"): "暂停抓取与发送",
     ("POST", "/api/runtime/resume"): "恢复抓取与发送",
     ("POST", "/api/runtime/clear-queue"): "清空待发送队列",
+    ("POST", "/api/runtime/reset-circuit"): "重置 QQ 目标熔断",
+    ("POST", "/api/runtime/retry-queue"): "重试待发送队列",
+    ("POST", "/api/runtime/remove-queue-item"): "移除待发送消息",
+    ("POST", "/api/runtime/dry-run"): "规则试跑预览",
+    ("POST", "/api/runtime/test-send"): "发送测试消息",
 }
 
 
@@ -461,6 +467,36 @@ class WebAdminServer:
         def api_runtime_clear_queue():
             payload = request.get_json(silent=True) or {}
             return run_api(self.runtime_clear_queue(payload))
+
+        @app.post("/api/runtime/reset-circuit")
+        @require_auth
+        def api_runtime_reset_circuit():
+            payload = request.get_json(silent=True) or {}
+            return run_api(self.runtime_reset_circuit(payload))
+
+        @app.post("/api/runtime/retry-queue")
+        @require_auth
+        def api_runtime_retry_queue():
+            payload = request.get_json(silent=True) or {}
+            return run_api(self.runtime_retry_queue(payload))
+
+        @app.post("/api/runtime/remove-queue-item")
+        @require_auth
+        def api_runtime_remove_queue_item():
+            payload = request.get_json(silent=True) or {}
+            return run_api(self.runtime_remove_queue_item(payload))
+
+        @app.post("/api/runtime/dry-run")
+        @require_auth
+        def api_runtime_dry_run():
+            payload = request.get_json(silent=True) or {}
+            return run_api(self.runtime_dry_run(payload), timeout=45.0)
+
+        @app.post("/api/runtime/test-send")
+        @require_auth
+        def api_runtime_test_send():
+            payload = request.get_json(silent=True) or {}
+            return run_api(self.runtime_test_send(payload), timeout=45.0)
 
         return app
 
@@ -862,6 +898,40 @@ class WebAdminServer:
             channel = str(item.get("channel", ""))
             queue_by_channel[channel] = queue_by_channel.get(channel, 0) + 1
 
+        channel_health: dict[str, Any] = {}
+        get_health = getattr(forwarder, "get_channel_health_snapshot", None)
+        if callable(get_health):
+            try:
+                channel_health = get_health() or {}
+            except Exception as exc:
+                logger.debug(f"[WebAdmin] 获取频道健康快照失败: {exc}")
+                channel_health = {}
+
+        qq_circuits: dict[str, Any] = {}
+        qq_sender = getattr(forwarder, "qq_sender", None)
+        get_circuits = getattr(qq_sender, "get_target_circuit_snapshot", None)
+        if callable(get_circuits):
+            try:
+                qq_circuits = get_circuits() or {}
+            except Exception as exc:
+                logger.debug(f"[WebAdmin] 获取 QQ 熔断快照失败: {exc}")
+                qq_circuits = {}
+
+        queue_retrying_count = 0
+        queue_items: list[Any] = []
+        get_queue_snapshot = getattr(forwarder, "get_queue_items_snapshot", None)
+        if callable(get_queue_snapshot):
+            try:
+                queue_snapshot = get_queue_snapshot(limit=50) or {}
+                queue_retrying_count = int(
+                    queue_snapshot.get("retrying_count", 0) or 0
+                )
+                queue_items = list(queue_snapshot.get("items", []) or [])
+            except Exception as exc:
+                logger.debug(f"[WebAdmin] 获取待发送队列快照失败: {exc}")
+                queue_retrying_count = 0
+                queue_items = []
+
         scheduler = self.plugin.scheduler
         runtime_tasks = getattr(self, "_runtime_tasks", set())
         send_lock = getattr(forwarder, "_send_dispatch_lock", None)
@@ -893,11 +963,15 @@ class WebAdminServer:
                         if isinstance(item, dict) and item.get("channel_username")
                     ]
                 ),
+                "health": channel_health,
             },
+            "qq_circuits": qq_circuits,
             "stats": self._to_plain(getattr(forwarder, "stats", {})),
             "queue": {
                 "total": len(all_pending),
                 "by_channel": queue_by_channel,
+                "retrying_count": queue_retrying_count,
+                "items": queue_items,
             },
         }
 
@@ -2134,3 +2208,183 @@ class WebAdminServer:
         data["pending_queue"] = []
         storage.save()
         return {"message": f"已清空 {channel} 的待发送队列（{old_len} 条）。"}
+
+    def _spawn_runtime_task(
+        self, coro, operation: dict[str, Any] | None = None
+    ) -> None:
+        """Schedule a background runtime task tracked by the web admin."""
+        self._track_runtime_task(coro, operation=operation)
+
+    async def runtime_reset_circuit(
+        self, payload: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        payload = payload if isinstance(payload, dict) else {}
+        raw_target = payload.get("target")
+        target = (
+            "all"
+            if raw_target is None or not str(raw_target).strip()
+            else str(raw_target).strip()
+        )
+        qq_sender = getattr(self.plugin.forwarder, "qq_sender", None)
+        reset_fn = getattr(qq_sender, "reset_target_circuit", None)
+        if callable(reset_fn):
+            cleared = int(reset_fn(None if target.lower() == "all" else target) or 0)
+        else:
+            raise WebAdminError("QQ 发送器未初始化，无法重置熔断。")
+
+        if target.lower() == "all":
+            message = f"已重置全部 QQ 目标熔断状态（清除 {cleared} 个）。"
+        else:
+            message = f"已重置 QQ 目标 {target} 的熔断状态（清除 {cleared} 个）。"
+        operation = self._new_runtime_operation("重置 QQ 熔断", message)
+        self._finish_runtime_operation(operation, "success", message)
+        return {
+            "cleared": cleared,
+            "target": target.lower() if target.lower() == "all" else target,
+            "message": message,
+        }
+
+    async def runtime_retry_queue(
+        self, payload: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        payload = payload if isinstance(payload, dict) else {}
+        raw_channel = payload.get("channel")
+        channel = self._normalize_optional_channel(raw_channel)
+        msg_id = self._parse_optional_positive_int(payload.get("msg_id"), "msg_id")
+        forwarder = self.plugin.forwarder
+        retry_fn = getattr(forwarder, "retry_pending_items", None)
+        if not callable(retry_fn):
+            raise WebAdminError("当前运行时不支持重试待发送队列。")
+        retried = int(retry_fn(channel, msg_id) or 0)
+        send_now = bool(payload.get("send_now", False))
+        send_triggered = bool(send_now and retried > 0)
+        if send_triggered:
+            send_fn = getattr(forwarder, "send_pending_messages", None)
+            if callable(send_fn):
+                operation = self._new_runtime_operation(
+                    "重试待发送队列",
+                    f"已重置 {retried} 条消息的重试退避，正在后台发送。",
+                )
+                self._spawn_runtime_task(
+                    send_fn(force_immediate=True), operation=operation
+                )
+            else:
+                send_triggered = False
+
+        if retried:
+            message = f"已重置 {retried} 条待发送消息的重试退避。"
+        else:
+            message = "没有需要重置重试退避的待发送消息。"
+        if send_triggered:
+            message += " 已触发立即发送。"
+        return {
+            "retried": retried,
+            "send_triggered": send_triggered,
+            "message": message,
+        }
+
+    async def runtime_remove_queue_item(
+        self, payload: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        payload = payload if isinstance(payload, dict) else {}
+        raw_channel = payload.get("channel")
+        channel = normalize_telegram_channel_name(
+            str(raw_channel or "").strip()
+        )
+        if not channel:
+            raise WebAdminError("缺少有效的 channel 参数。")
+        msg_id = self._parse_required_positive_int(payload.get("msg_id"), "msg_id")
+        forwarder = self.plugin.forwarder
+        remove_fn = getattr(forwarder, "remove_pending_item", None)
+        if not callable(remove_fn):
+            raise WebAdminError("当前运行时不支持移除待发送消息。")
+        removed = bool(remove_fn(channel, msg_id))
+        if removed:
+            message = f"已从 {channel} 的待发送队列移除消息 #{msg_id}。"
+        else:
+            message = f"未找到待移除的消息：{channel} #{msg_id}。"
+        return {
+            "removed": removed,
+            "channel": channel,
+            "msg_id": msg_id,
+            "message": message,
+        }
+
+    async def runtime_dry_run(
+        self, payload: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        payload = payload if isinstance(payload, dict) else {}
+        raw_channel = payload.get("channel")
+        channel = normalize_telegram_channel_name(
+            str(raw_channel or "").strip()
+        )
+        if not channel:
+            raise WebAdminError("缺少有效的 channel 参数。")
+        limit_raw = payload.get("limit", 10)
+        try:
+            limit = 10 if limit_raw in (None, "") else int(limit_raw)
+        except (TypeError, ValueError) as exc:
+            raise WebAdminError("limit 必须是 1~20 的整数。") from exc
+        limit = max(1, min(20, limit))
+        dry_run_fn = getattr(self.plugin.forwarder, "dry_run_channel", None)
+        if not callable(dry_run_fn):
+            raise WebAdminError("当前运行时不支持规则试跑预览。")
+        return await dry_run_fn(channel, limit=limit)
+
+    async def runtime_test_send(
+        self, payload: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        payload = payload if isinstance(payload, dict) else {}
+        raw_target = payload.get("target")
+        target = str(raw_target or "").strip()
+        if not target:
+            raise WebAdminError("缺少有效的 target 参数。")
+        raw_text = payload.get("text")
+        text = str(raw_text).strip() if raw_text is not None else None
+        send_test = getattr(
+            self.plugin.forwarder, "send_test_message", None
+        )
+        if not callable(send_test):
+            raise WebAdminError("当前运行时不支持测试发送。")
+        operation = self._new_runtime_operation(
+            "发送测试消息", f"正在向 {target} 发送测试消息。"
+        )
+        try:
+            result = await send_test(target, text=text)
+        except Exception as exc:
+            self._finish_runtime_operation(operation, "failed", f"发送失败：{exc}")
+            raise
+        result_dict = result if isinstance(result, dict) else {"result": result}
+        resolved_target = str(result_dict.get("target") or target)
+        count = len(result_dict.get("message_ids") or [])
+        self._finish_runtime_operation(
+            operation,
+            "success",
+            f"测试消息已发送至 {resolved_target}（消息 ID 数 {count}）。",
+        )
+        return result_dict
+
+    @staticmethod
+    def _normalize_optional_channel(value: Any) -> str | None:
+        raw = str(value or "").strip()
+        if not raw or raw.lower() == "all":
+            return None
+        return normalize_telegram_channel_name(raw)
+
+    @staticmethod
+    def _parse_optional_positive_int(value: Any, field_name: str) -> int | None:
+        if value is None or str(value).strip() == "":
+            return None
+        return WebAdminServer._parse_required_positive_int(value, field_name)
+
+    @staticmethod
+    def _parse_required_positive_int(value: Any, field_name: str) -> int:
+        if isinstance(value, bool) or not isinstance(value, (int, str)):
+            raise WebAdminError(f"{field_name} 必须是正整数。")
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError) as exc:
+            raise WebAdminError(f"{field_name} 必须是正整数。") from exc
+        if parsed <= 0:
+            raise WebAdminError(f"{field_name} 必须是正整数。")
+        return parsed

@@ -8,6 +8,7 @@ export const FORWARD_GROUPS = [
     fields: [
       { key: "check_interval", label: "检测间隔", type: "int", suffix: "秒", defaultValue: 60 },
       { key: "send_interval", label: "发送间隔", type: "int", suffix: "秒", defaultValue: 60 },
+      { key: "channel_fetch_concurrency", label: "频道抓取并发（1~16）", type: "int", defaultValue: 4 },
       { key: "batch_size_limit", label: "单次发送批次上限", type: "int", defaultValue: 3 },
       { key: "retention_period", label: "消息保留时间", type: "int", suffix: "秒", defaultValue: 86400 },
       { key: "curfew_time", label: "宵禁时间段", type: "text", placeholder: "23:00-07:00", defaultValue: "" },
@@ -53,6 +54,8 @@ export const FORWARD_GROUPS = [
       { key: "qq_target_fail_fast_consecutive_failures", label: "QQ 连续失败快停阈值", type: "int", defaultValue: 3 },
       { key: "target_circuit_fail_threshold", label: "QQ 目标熔断阈值", type: "int", defaultValue: 3 },
       { key: "target_circuit_cooldown_sec", label: "QQ 目标熔断冷却", type: "int", suffix: "秒", defaultValue: 300 },
+      { key: "media_download_concurrency", label: "媒体下载并发（1~8）", type: "int", defaultValue: 3 },
+      { key: "qq_target_send_concurrency", label: "QQ 目标发送并发（1~8）", type: "int", defaultValue: 3 },
       { key: "send_result_strict_ack", label: "严格 ACK 移除队列", type: "bool", defaultValue: false },
     ],
   },

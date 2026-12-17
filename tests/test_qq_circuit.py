@@ -110,3 +110,64 @@ class TestIntegrationFlow:
         m.record_target_success(state, "g1")
         assert m.target_is_open(state, "g1", now_ts=100.0) is False
         assert "g1" not in state
+
+
+class TestSnapshotAndReset:
+    def test_snapshot_lists_open_and_failing_entries_without_mutating(self):
+        m = load_circuit_module()
+        state = {
+            "open": {"consecutive_failures": 3, "open_until": 200.0},
+            "failing": {"consecutive_failures": 2, "open_until": 0.0},
+            "expired": {"consecutive_failures": 1, "open_until": 50.0},
+            "clean": {"consecutive_failures": 0, "open_until": 0.0},
+        }
+        before = {key: dict(value) for key, value in state.items()}
+
+        snapshot = m.snapshot_target_circuits(state, now_ts=100.0)
+
+        assert snapshot["open"] == {
+            "consecutive_failures": 3,
+            "is_open": True,
+            "open_until": 200.0,
+            "remaining_sec": 100.0,
+        }
+        assert snapshot["failing"] == {
+            "consecutive_failures": 2,
+            "is_open": False,
+            "open_until": 0.0,
+            "remaining_sec": 0.0,
+        }
+        assert snapshot["expired"]["is_open"] is False
+        assert snapshot["expired"]["remaining_sec"] == 0.0
+        assert "clean" not in snapshot
+        assert state == before
+
+        snapshot["open"]["consecutive_failures"] = 999
+        assert state["open"]["consecutive_failures"] == 3
+
+    def test_reset_target_circuit_single_and_all(self):
+        m = load_circuit_module()
+        state = {
+            "g1": {"consecutive_failures": 3, "open_until": 200.0},
+            "g2": {"consecutive_failures": 1, "open_until": 0.0},
+        }
+
+        assert m.reset_target_circuit(state, "g1") == 1
+        assert set(state) == {"g2"}
+        assert m.reset_target_circuit(state, "g1") == 0
+
+        assert m.reset_target_circuit(state, "all") == 1
+        assert state == {}
+
+        state.update(
+            {
+                "a": {"consecutive_failures": 1, "open_until": 0.0},
+                "b": {"consecutive_failures": 2, "open_until": 300.0},
+            }
+        )
+        assert m.reset_target_circuit(state, None) == 2
+        assert state == {}
+
+        state["c"] = {"consecutive_failures": 1, "open_until": 0.0}
+        assert m.reset_target_circuit(state, "") == 1
+        assert state == {}

@@ -4,6 +4,7 @@ import asyncio
 import importlib.util
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -134,6 +135,43 @@ class FakeStorage:
             if item["channel"] != channel_name or item["id"] not in msg_ids:
                 continue
             item["completed_qq_targets"] = []
+
+
+class BatchingFakeStorage(FakeStorage):
+    def __init__(self, pending: list[dict]):
+        super().__init__(pending)
+        self.batch_entries = 0
+        self.batch_depth = 0
+        self.outside_batch_mutations: list[str] = []
+
+    @contextmanager
+    def batch_save(self):
+        self.batch_entries += 1
+        self.batch_depth += 1
+        try:
+            yield
+        finally:
+            self.batch_depth -= 1
+
+    def _record_mutation(self, name: str) -> None:
+        if self.batch_depth == 0:
+            self.outside_batch_mutations.append(name)
+
+    def add_batch_to_pending_queue(self, channel_name: str, messages: list[dict]) -> int:
+        self._record_mutation("add_batch")
+        return super().add_batch_to_pending_queue(channel_name, messages)
+
+    def update_last_id(self, channel_name: str, last_id: int) -> None:
+        self._record_mutation("update_last_id")
+        return super().update_last_id(channel_name, last_id)
+
+    def remove_ids_from_pending(self, channel_name: str, msg_ids: list[int]) -> None:
+        self._record_mutation("remove_ids")
+        return super().remove_ids_from_pending(channel_name, msg_ids)
+
+    def clear_pending_retry(self, channel_name: str, msg_ids: list[int]) -> None:
+        self._record_mutation("clear_pending_retry")
+        return super().clear_pending_retry(channel_name, msg_ids)
 
 
 class QQSendSummary(SimpleNamespace):
@@ -278,6 +316,18 @@ def load_forwarder_module():
         _restore_modules(snapshot)
 
 
+def load_real_downloader_module():
+    path = Path(__file__).resolve().parents[1] / "core" / "downloader.py"
+    spec = importlib.util.spec_from_file_location(
+        "test_forwarder_real_downloader", path
+    )
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
 def test_load_forwarder_module_restores_stubbed_modules(monkeypatch):
     sentinel = object()
     monkeypatch.setitem(sys.modules, "astrbot", sentinel)
@@ -298,6 +348,10 @@ def make_forwarder(forwarder_module, storage: FakeStorage, *, strict_ack: bool):
     forwarder._queue_clear_active = False
     forwarder._active_send_tasks = set()
     forwarder._active_tasks = set()
+    forwarder._channel_locks = {}
+    forwarder._channel_last_check = {}
+    forwarder._channel_flood_wait_until = {}
+    forwarder._channel_health = {}
     forwarder._shutdown_complete = asyncio.Event()
     forwarder._track_current_task = lambda: None
     forwarder._is_curfew = lambda: False
@@ -811,6 +865,171 @@ async def test_check_updates_force_bypasses_channel_interval():
     forwarder._fetch_channel_messages.assert_awaited_once()
     assert storage.pending[0]["id"] == 901
     assert storage.get_channel_data("demo")["last_post_id"] == 901
+
+
+def test_extract_flood_wait_seconds_handles_missing_and_zero_values():
+    forwarder_module = load_forwarder_module()
+
+    class FloodWaitError(Exception):
+        def __init__(self, seconds=None):
+            if seconds is not None:
+                self.seconds = seconds
+
+    assert forwarder_module._extract_flood_wait_seconds(FloodWaitError()) == 1
+    assert forwarder_module._extract_flood_wait_seconds(FloodWaitError(0)) == 1
+    assert forwarder_module._extract_flood_wait_seconds(FloodWaitError(7)) == 7
+    assert forwarder_module._extract_flood_wait_seconds(RuntimeError("x")) is None
+
+
+@pytest.mark.asyncio
+async def test_check_updates_respects_channel_fetch_concurrency():
+    forwarder_module = load_forwarder_module()
+    storage = FakeStorage([])
+    forwarder = make_forwarder(forwarder_module, storage, strict_ack=True)
+    forwarder.config["source_channels"] = [
+        {"channel_username": f"chan-{index}", "priority": 0}
+        for index in range(1, 5)
+    ]
+    forwarder.config["forward_config"]["channel_fetch_concurrency"] = 2
+    forwarder._get_effective_config = lambda channel: {
+        "check_interval": 0,
+        "msg_limit": 1,
+    }
+    release = asyncio.Event()
+    two_started = asyncio.Event()
+    started: list[str] = []
+    active = 0
+    max_active = 0
+
+    async def fetch_channel_messages(channel_name, start_date, msg_limit):
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        started.append(channel_name)
+        if active >= 2:
+            two_started.set()
+        await release.wait()
+        active -= 1
+        return []
+
+    forwarder._fetch_channel_messages = fetch_channel_messages
+    forwarder._prepare_album_boundaries = AsyncMock(
+        side_effect=lambda channel, msgs, limit: msgs
+    )
+    forwarder._is_monitor_matched = MagicMock(return_value=False)
+    task = asyncio.create_task(forwarder.check_updates(force=True))
+    try:
+        await asyncio.wait_for(two_started.wait(), timeout=1)
+        await asyncio.sleep(0.01)
+        assert max_active == 2
+        assert sorted(started) == ["chan-1", "chan-2"]
+        release.set()
+        report = await asyncio.wait_for(task, timeout=1)
+    finally:
+        release.set()
+
+    assert max_active == 2
+    assert report.added_count == 0
+
+
+@pytest.mark.asyncio
+async def test_flood_wait_cooldown_skips_force_and_snapshot_reports_health():
+    forwarder_module = load_forwarder_module()
+    storage = FakeStorage([])
+    storage.channel_data["demo"] = {"last_post_id": 100}
+    forwarder = make_forwarder(forwarder_module, storage, strict_ack=True)
+    forwarder.config["source_channels"] = [
+        {"channel_username": "demo", "priority": 0}
+    ]
+    forwarder._get_effective_config = lambda channel: {
+        "enable_deduplication": False,
+        "check_interval": 0,
+        "msg_limit": 1,
+    }
+    state = {"mode": "flood"}
+
+    class FloodWaitError(Exception):
+        def __init__(self, seconds):
+            self.seconds = seconds
+
+    class MessageIterator:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if state["mode"] == "flood":
+                raise FloodWaitError(30)
+            if state["mode"] == "error":
+                raise RuntimeError("channel unavailable")
+            raise StopAsyncIteration
+
+    forwarder.client = SimpleNamespace(
+        get_input_entity=AsyncMock(return_value=SimpleNamespace()),
+        iter_messages=lambda **_kwargs: MessageIterator(),
+    )
+
+    started_at = time.time()
+    assert await forwarder._fetch_channel_messages("demo", None, 10) == []
+    wait_until = forwarder._channel_flood_wait_until["demo"]
+    assert started_at + 29 <= wait_until <= time.time() + 31
+
+    snapshot = forwarder.get_channel_health_snapshot()
+    assert snapshot["demo"]["status"] == "flood_wait"
+    assert snapshot["demo"]["last_error"] == "FloodWait (30s)"
+    assert snapshot["demo"]["flood_wait_until"] == wait_until
+    assert 28 <= snapshot["demo"]["flood_wait_remaining_sec"] <= 31
+
+    real_fetch = forwarder._fetch_channel_messages
+    forwarder._fetch_channel_messages = AsyncMock(side_effect=real_fetch)
+    forwarder_module.logger.warning.reset_mock()
+    await forwarder.check_updates(force=True)
+    forwarder._fetch_channel_messages.assert_not_awaited()
+    assert any(
+        "FloodWait" in str(call.args[0]) and "跳过本轮拉取" in str(call.args[0])
+        for call in forwarder_module.logger.warning.call_args_list
+    )
+
+    forwarder._channel_flood_wait_until["demo"] = time.time() - 1
+    state["mode"] = "ok"
+    await forwarder.check_updates(force=True)
+    forwarder._fetch_channel_messages.assert_awaited_once()
+    assert "demo" not in forwarder._channel_flood_wait_until
+    ok_snapshot = forwarder.get_channel_health_snapshot()
+    assert ok_snapshot["demo"]["status"] == "ok"
+    assert ok_snapshot["demo"]["last_error"] == ""
+    assert ok_snapshot["demo"]["last_success_at"] is not None
+    assert ok_snapshot["demo"]["flood_wait_remaining_sec"] == 0
+    last_success_at = ok_snapshot["demo"]["last_success_at"]
+
+    state["mode"] = "error"
+    assert await real_fetch("demo", None, 10) == []
+    error_snapshot = forwarder.get_channel_health_snapshot()
+    assert error_snapshot["demo"]["status"] == "error"
+    assert error_snapshot["demo"]["last_error"] == "channel unavailable"
+    assert error_snapshot["demo"]["last_success_at"] == last_success_at
+    assert error_snapshot["demo"]["flood_wait_remaining_sec"] == 0
+
+    forwarder._channel_health["idle_chan"] = {
+        "status": "flood_wait",
+        "last_checked_at": 1.0,
+        "last_success_at": None,
+        "last_error": "FloodWait (5s)",
+        "flood_wait_until": 10.0,
+    }
+    forwarder._channel_flood_wait_until["idle_chan"] = 10.0
+    forwarder._channel_health["was_ok"] = {
+        "status": "flood_wait",
+        "last_checked_at": 1.0,
+        "last_success_at": 5.0,
+        "last_error": "FloodWait (5s)",
+        "flood_wait_until": 10.0,
+    }
+    expired_snapshot = forwarder.get_channel_health_snapshot(now=20.0)
+    assert expired_snapshot["idle_chan"]["status"] == "idle"
+    assert expired_snapshot["idle_chan"]["flood_wait_until"] == 0.0
+    assert expired_snapshot["idle_chan"]["flood_wait_remaining_sec"] == 0.0
+    assert expired_snapshot["was_ok"]["status"] == "ok"
+    assert forwarder._channel_health["idle_chan"]["status"] == "flood_wait"
 
 
 @pytest.mark.asyncio
@@ -1877,7 +2096,7 @@ async def test_send_pending_drops_entire_album_when_one_image_contains_qr_code()
         "has_exclusive_qq_sessions": False,
     }
     forwarder.downloader.contains_qr_code = AsyncMock(
-        side_effect=lambda msg: msg.id == 612
+        side_effect=lambda msg, image_bytes=None: msg.id == 612
     )
     forwarder._send_sorted_messages_in_batches = AsyncMock()
     forwarder.client.get_messages = AsyncMock(
@@ -3575,3 +3794,783 @@ async def test_send_report_excludes_messages_captured_after_initial_snapshot():
     assert report.acknowledged == frozenset({("demo", 1001)})
     assert report.remaining_count == 1
     assert [item["id"] for item in storage.pending] == [1002]
+
+
+@pytest.mark.asyncio
+async def test_check_updates_batches_queue_add_and_last_id():
+    forwarder_module = load_forwarder_module()
+    storage = BatchingFakeStorage([])
+    forwarder = make_forwarder(forwarder_module, storage, strict_ack=True)
+    forwarder._channel_locks = {}
+    forwarder._channel_last_check = {}
+    forwarder._get_effective_config = lambda channel: {
+        "check_interval": 0,
+        "msg_limit": 1,
+    }
+    forwarder.message_merger = SimpleNamespace(
+        find_defer_from_index=MagicMock(return_value=None),
+        merge_messages=MagicMock(side_effect=lambda pairs: pairs),
+    )
+    forwarder._fetch_channel_messages = AsyncMock(
+        return_value=[
+            SimpleNamespace(
+                id=1201,
+                text="new",
+                date=forwarder_module.datetime.now(),
+                grouped_id=None,
+                reply_markup=None,
+            )
+        ]
+    )
+    forwarder._prepare_album_boundaries = AsyncMock(
+        side_effect=lambda channel, msgs, limit: msgs
+    )
+    forwarder._is_monitor_matched = MagicMock(return_value=False)
+
+    await forwarder.check_updates(force=True)
+
+    assert storage.batch_entries == 1
+    assert storage.outside_batch_mutations == []
+    assert storage.pending[0]["id"] == 1201
+    assert storage.get_channel_data("demo")["last_post_id"] == 1201
+
+
+@pytest.mark.asyncio
+async def test_send_pending_writeback_runs_inside_storage_batch():
+    forwarder_module = load_forwarder_module()
+    storage = BatchingFakeStorage(
+        [
+            {
+                "channel": "demo",
+                "id": 1301,
+                "time": time.time(),
+                "grouped_id": None,
+                "is_cold_start": False,
+                "is_monitored": False,
+            }
+        ]
+    )
+    forwarder = make_forwarder(forwarder_module, storage, strict_ack=True)
+    forwarder._send_sorted_messages_in_batches = AsyncMock(
+        return_value=QQSendSummary(
+            acked_batch_indexes=(0,),
+            failed_batch_indexes=(),
+            deferred_batch_indexes=(),
+            error_types={},
+        )
+    )
+
+    await forwarder.send_pending_messages()
+
+    assert storage.batch_entries >= 1
+    assert storage.outside_batch_mutations == []
+    assert storage.pending == []
+
+
+@pytest.mark.asyncio
+async def test_send_pending_downloads_image_once_and_reuses_for_qq(tmp_path):
+    forwarder_module = load_forwarder_module()
+    image_bytes = b"\x89PNG\r\n\x1a\nprefetched"
+    msg = SimpleNamespace(
+        id=801,
+        text="caption",
+        date=1,
+        photo=object(),
+        media=object(),
+        sticker=False,
+        video=None,
+        voice=None,
+        audio=None,
+        document=None,
+        file=SimpleNamespace(size=0, mime_type="image/png", ext=".png"),
+        reply_markup=None,
+        reply_to=None,
+        grouped_id=None,
+    )
+    fake_client = MagicMock()
+    fake_client.download_media = AsyncMock(return_value=image_bytes)
+    fake_client.get_messages = AsyncMock(return_value=[msg])
+
+    storage = FakeStorage(
+        [
+            {
+                "channel": "demo",
+                "id": 801,
+                "time": time.time(),
+                "grouped_id": None,
+                "is_cold_start": False,
+                "is_monitored": False,
+            }
+        ]
+    )
+    forwarder = make_forwarder(forwarder_module, storage, strict_ack=True)
+    del forwarder._is_content_safety_matched
+    forwarder.client = fake_client
+    downloader = load_real_downloader_module().MediaDownloader(
+        fake_client, tmp_path, retry_delay_sec=0
+    )
+    downloader.contains_qr_code = AsyncMock(return_value=False)
+    forwarder.downloader = downloader
+    forwarder.content_safety_filter = MagicMock()
+    forwarder.content_safety_filter.check_qr.return_value = {
+        "filter": False,
+        "msg": "ok",
+    }
+    forwarder.content_safety_filter.check_ai = AsyncMock(
+        return_value={"filter": False, "msg": "ok"}
+    )
+    forwarder.config["forward_config"].update(
+        {
+            "ai_filter_enabled": True,
+            "qr_filter_enabled": True,
+            "content_filter_max_image_mb": 5,
+        }
+    )
+    forwarder._get_effective_config = lambda channel: {
+        "priority": 0,
+        "forward_types": ["图片"],
+        "max_file_size": 0,
+        "filter_keywords": [],
+        "filter_regex_patterns": [],
+        "filter_qr_code_images": True,
+        "effective_target_qq_sessions": ["test:GroupMessage:1"],
+        "has_exclusive_qq_sessions": False,
+    }
+    reused_files = []
+
+    async def verify_reuse(batches, **kwargs):
+        msgs, _channel = batches[0]
+        reused_files.extend(
+            await forwarder.downloader.download_media(msgs[0], max_size_mb=0)
+        )
+        return QQSendSummary(
+            acked_batch_indexes=(0,),
+            failed_batch_indexes=(),
+            deferred_batch_indexes=(),
+            error_types={},
+        )
+
+    forwarder._send_sorted_messages_in_batches = AsyncMock(
+        side_effect=verify_reuse
+    )
+    sentinel = SimpleNamespace(id=999, photo=object())
+    downloader.register_prefetched_image(sentinel, b"sentinel")
+
+    await forwarder.send_pending_messages()
+
+    assert fake_client.download_media.await_count == 1
+    assert fake_client.download_media.await_args.args == (msg,)
+    assert fake_client.download_media.await_args.kwargs == {"file": bytes}
+    assert forwarder.content_safety_filter.check_ai.await_args.args[1] == image_bytes
+    assert downloader.contains_qr_code.await_args.kwargs["image_bytes"] == image_bytes
+    assert len(reused_files) == 1
+    assert Path(reused_files[0]).read_bytes() == image_bytes
+    assert downloader._prefetched_images == {}
+
+
+@pytest.mark.asyncio
+async def test_send_pending_clears_prefetch_cache_on_empty_queue():
+    forwarder_module = load_forwarder_module()
+    forwarder = make_forwarder(
+        forwarder_module, FakeStorage([]), strict_ack=True
+    )
+    forwarder.downloader = MagicMock()
+
+    await forwarder.send_pending_messages()
+
+    forwarder.downloader.clear_prefetched_images.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_send_pending_clears_prefetch_cache_when_sender_raises():
+    forwarder_module = load_forwarder_module()
+    storage = FakeStorage(
+        [
+            {
+                "channel": "demo",
+                "id": 1401,
+                "time": time.time(),
+                "grouped_id": None,
+                "is_cold_start": False,
+                "is_monitored": False,
+            }
+        ]
+    )
+    forwarder = make_forwarder(forwarder_module, storage, strict_ack=True)
+    forwarder.downloader = MagicMock()
+    forwarder._send_sorted_messages_in_batches = AsyncMock(
+        side_effect=RuntimeError("boom")
+    )
+
+    await forwarder.send_pending_messages()
+
+    forwarder.downloader.clear_prefetched_images.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_send_pending_groups_same_grouped_id_per_channel():
+    forwarder_module = load_forwarder_module()
+    pending = [
+        {
+            "channel": "demo-a",
+            "id": 201,
+            "time": 4,
+            "grouped_id": 77,
+            "is_cold_start": False,
+            "is_monitored": False,
+        },
+        {
+            "channel": "demo-a",
+            "id": 202,
+            "time": 3,
+            "grouped_id": 77,
+            "is_cold_start": False,
+            "is_monitored": False,
+        },
+        {
+            "channel": "demo-b",
+            "id": 301,
+            "time": 2,
+            "grouped_id": 77,
+            "is_cold_start": False,
+            "is_monitored": False,
+        },
+        {
+            "channel": "demo-b",
+            "id": 302,
+            "time": 1,
+            "grouped_id": 77,
+            "is_cold_start": False,
+            "is_monitored": False,
+        },
+    ]
+    storage = FakeStorage(pending)
+    forwarder = make_forwarder(forwarder_module, storage, strict_ack=True)
+    forwarder.config["forward_config"]["batch_size_limit"] = 3
+    forwarder._get_effective_config = lambda channel: {
+        "priority": 0,
+        "forward_types": ["文字"],
+        "max_file_size": 0,
+        "filter_keywords": [],
+        "filter_regex_patterns": [],
+        "effective_target_qq_sessions": ["test:GroupMessage:1"],
+        "has_exclusive_qq_sessions": False,
+    }
+    forwarder._send_sorted_messages_in_batches = AsyncMock(
+        return_value=QQSendSummary(
+            acked_batch_indexes=(0, 1),
+            failed_batch_indexes=(),
+            deferred_batch_indexes=(),
+            error_types={},
+        )
+    )
+
+    await forwarder.send_pending_messages()
+
+    sent_batches = forwarder._send_sorted_messages_in_batches.await_args.args[0]
+    assert [channel for _, channel in sent_batches] == ["demo-a", "demo-b"]
+    assert [
+        [msg.id for msg in msgs] for msgs, _ in sent_batches
+    ] == [[201, 202], [301, 302]]
+
+
+@pytest.mark.asyncio
+async def test_send_pending_treats_zero_grouped_id_as_single():
+    forwarder_module = load_forwarder_module()
+    storage = FakeStorage(
+        [
+            {
+                "channel": "demo",
+                "id": 211,
+                "time": 2,
+                "grouped_id": 0,
+                "is_cold_start": False,
+                "is_monitored": False,
+            },
+            {
+                "channel": "demo",
+                "id": 212,
+                "time": 1,
+                "grouped_id": None,
+                "is_cold_start": False,
+                "is_monitored": False,
+            },
+        ]
+    )
+    forwarder = make_forwarder(forwarder_module, storage, strict_ack=True)
+    forwarder.config["forward_config"]["batch_size_limit"] = 2
+    forwarder._send_sorted_messages_in_batches = AsyncMock(
+        return_value=QQSendSummary(
+            acked_batch_indexes=(0, 1),
+            failed_batch_indexes=(),
+            deferred_batch_indexes=(),
+            error_types={},
+        )
+    )
+
+    await forwarder.send_pending_messages()
+
+    sent_batches = forwarder._send_sorted_messages_in_batches.await_args.args[0]
+    assert len(sent_batches) == 2
+    assert [[msg.id for msg in msgs] for msgs, _ in sent_batches] == [
+        [211],
+        [212],
+    ]
+
+
+@pytest.mark.asyncio
+async def test_send_sorted_caches_effective_config_within_cycle_only():
+    forwarder_module = load_forwarder_module()
+    storage = FakeStorage(
+        [
+            {
+                "channel": "demo",
+                "id": 1501,
+                "time": time.time(),
+                "grouped_id": None,
+                "is_cold_start": False,
+                "is_monitored": False,
+            }
+        ]
+    )
+    forwarder = make_forwarder(forwarder_module, storage, strict_ack=True)
+    calls = []
+
+    def effective_config(channel):
+        calls.append(channel)
+        return {
+            "priority": 0,
+            "forward_types": ["文字"],
+            "max_file_size": 0,
+            "filter_keywords": [],
+            "filter_regex_patterns": [],
+            "effective_target_qq_sessions": ["test:GroupMessage:1"],
+            "has_exclusive_qq_sessions": False,
+        }
+
+    forwarder._get_effective_config = effective_config
+    forwarder.qq_sender = SimpleNamespace(
+        send=AsyncMock(
+            return_value=QQSendSummary(
+                acked_batch_indexes=(0,),
+                failed_batch_indexes=(),
+                deferred_batch_indexes=(),
+                error_types={},
+                target_sessions=("test:GroupMessage:1",),
+                target_sessions_by_batch={0: ("test:GroupMessage:1",)},
+                completed_target_sessions={},
+            )
+        )
+    )
+    forwarder._get_display_name = AsyncMock(return_value="demo")
+
+    await forwarder.send_pending_messages()
+    assert calls == ["demo"]
+
+    calls.clear()
+    msg = SimpleNamespace(
+        id=1502,
+        text="x",
+        date=1,
+        photo=None,
+        video=None,
+        voice=None,
+        audio=None,
+        document=None,
+        reply_markup=None,
+        grouped_id=None,
+    )
+    await forwarder._send_sorted_messages_in_batches([([msg], "demo")])
+    assert calls == ["demo"]
+
+
+@pytest.mark.asyncio
+async def test_send_sorted_marks_telegram_failure_as_failed():
+    forwarder_module = load_forwarder_module()
+    forwarder = make_forwarder(
+        forwarder_module, FakeStorage([]), strict_ack=True
+    )
+    forwarder.config["target_channel"] = "tg-target"
+    forwarder._get_effective_config = lambda channel: {
+        "priority": 0,
+        "forward_types": ["文字"],
+        "max_file_size": 0,
+        "filter_keywords": [],
+        "filter_regex_patterns": [],
+        "effective_target_qq_sessions": [],
+        "has_exclusive_qq_sessions": False,
+    }
+    forwarder.qq_sender = SimpleNamespace(send=AsyncMock())
+    forwarder.tg_sender = SimpleNamespace(
+        send=AsyncMock(side_effect=RuntimeError("tg down"))
+    )
+    msg = SimpleNamespace(
+        id=1601,
+        text="x",
+        date=1,
+        photo=None,
+        video=None,
+        voice=None,
+        audio=None,
+        document=None,
+        reply_markup=None,
+        grouped_id=None,
+    )
+
+    summary = await forwarder._send_sorted_messages_in_batches(
+        [([msg], "demo")]
+    )
+
+    assert summary.telegram_acked_batch_indexes == ()
+    assert summary.telegram_failed_batch_indexes == (0,)
+    assert summary.attempted_batch_indexes == (0,)
+    assert forwarder.stats["forward_failed"] == 1
+    forwarder.tg_sender.send.assert_awaited_once()
+
+
+def _make_dry_run_message(msg_id, text="", **overrides):
+    base = {
+        "id": msg_id,
+        "text": text,
+        "date": 1700000000 + msg_id,
+        "photo": None,
+        "video": None,
+        "voice": None,
+        "audio": None,
+        "document": None,
+        "media": None,
+        "reply_markup": None,
+        "grouped_id": None,
+        "entities": [],
+    }
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+@pytest.mark.asyncio
+async def test_dry_run_channel_is_read_only_and_propagates_album_filters():
+    forwarder_module = load_forwarder_module()
+    forwarder = forwarder_module.Forwarder.__new__(forwarder_module.Forwarder)
+    forwarder.config = {
+        "forward_config": {
+            "forward_types": ["文字", "图片", "视频", "音频", "文件"],
+            "max_file_size": 10,
+            "filter_keywords": ["广告"],
+            "filter_regex": "",
+            "monitor_keywords": ["紧急"],
+            "monitor_regex": "",
+            "filter_spoiler_messages": True,
+            "ai_filter_enabled": True,
+            "qr_filter_enabled": False,
+            "qq_album_merge": True,
+        },
+        "target_qq_session": ["demo:GroupMessage:1"],
+        "target_channel": "@tgdest",
+        "source_channels": [{"channel_username": "demo"}],
+    }
+    forwarder._ensure_client_ready = AsyncMock(return_value=True)
+    forwarder.client = SimpleNamespace(
+        get_messages=AsyncMock(),
+        download_media=AsyncMock(),
+    )
+    forwarder.storage = SimpleNamespace(
+        get_all_pending=MagicMock(return_value=[]),
+        save=MagicMock(),
+        reset_pending_retry_backoff=MagicMock(),
+    )
+    spoiler_entity = type("MessageEntitySpoiler", (), {})()
+    oversized_document = SimpleNamespace(size=20 * 1024 * 1024)
+    messages = [
+        _make_dry_run_message(1, "hello 广告"),
+        _make_dry_run_message(2, "normal sibling", grouped_id=99),
+        _make_dry_run_message(
+            3, "spoiler sibling", grouped_id=99, entities=[spoiler_entity]
+        ),
+        _make_dry_run_message(
+            4,
+            "big file",
+            document=object(),
+            media=SimpleNamespace(document=oversized_document),
+        ),
+        _make_dry_run_message(5, "紧急通知", grouped_id=42),
+    ]
+    # Return newest-first like Telegram; dry-run must sort chronologically by id.
+    forwarder.client.get_messages.return_value = list(reversed(messages))
+
+    def merge_messages(pairs):
+        merged = []
+        for channel, msg in pairs:
+            if msg.id in (2, 3):
+                msg._merge_group_id = "rule-group"
+            merged.append((channel, msg))
+        return merged
+
+    forwarder.message_merger = SimpleNamespace(merge_messages=merge_messages)
+
+    result = await forwarder.dry_run_channel("@demo", limit=50)
+
+    forwarder.client.get_messages.assert_awaited_once_with("demo", limit=20)
+    forwarder.client.download_media.assert_not_awaited()
+    forwarder.storage.save.assert_not_called()
+    forwarder.storage.reset_pending_retry_backoff.assert_not_called()
+    assert result["channel"] == "demo"
+    assert result["effective_targets"] == {
+        "qq": ["demo:GroupMessage:1"],
+        "telegram": "@tgdest",
+    }
+    assert result["album_merge"] is True
+    assert "AI 内容过滤" in result["visual_filters_note"]
+    assert result["summary"] == {
+        "total": 5,
+        "would_forward": 1,
+        "would_filter": 4,
+        "monitored_hits": 1,
+    }
+    assert [item["id"] for item in result["items"]] == [1, 2, 3, 4, 5]
+    by_id = {item["id"]: item for item in result["items"]}
+    assert by_id[1]["decision"] == "filtered"
+    assert "命中文本过滤规则" in by_id[1]["reason"]
+    assert by_id[2]["merge_group_id"] == "rule-group"
+    # Sibling of a spoiler-filtered album item is filtered with the album reason.
+    assert by_id[2]["decision"] == "filtered"
+    assert by_id[2]["reason"] == "同相册消息命中过滤"
+    assert by_id[3]["decision"] == "filtered"
+    assert by_id[3]["reason"] == "遮罩/剧透消息"
+    assert by_id[4]["decision"] == "filtered"
+    assert "文件大小" in by_id[4]["reason"]
+    assert by_id[5]["decision"] == "forward"
+    assert by_id[5]["monitored"] is True
+    assert by_id[5]["text_preview"] == "紧急通知"
+    assert by_id[5]["merge_group_id"] is None
+    assert by_id[5]["type"] == "文字"
+
+
+@pytest.mark.asyncio
+async def test_dry_run_channel_requires_ready_client():
+    forwarder_module = load_forwarder_module()
+    forwarder = forwarder_module.Forwarder.__new__(forwarder_module.Forwarder)
+    forwarder.config = {"forward_config": {}, "source_channels": []}
+    forwarder._ensure_client_ready = AsyncMock(return_value=False)
+
+    with pytest.raises(RuntimeError, match="Telegram 客户端未连接或未授权"):
+        await forwarder.dry_run_channel("demo")
+
+
+def test_retry_pending_items_fallback_preserves_delivery_progress():
+    forwarder_module = load_forwarder_module()
+    forwarder = forwarder_module.Forwarder.__new__(forwarder_module.Forwarder)
+    storage = SimpleNamespace(
+        persistence={
+            "channels": {
+                "demo": {
+                    "pending_queue": [
+                        {
+                            "id": 1,
+                            "retry_count": 3,
+                            "next_retry_at": 2000.0,
+                            "last_error_type": "timeout",
+                            "last_error_code": "E1",
+                            "last_tg_target": "@tgdest",
+                            "completed_qq_targets": ["aiocqhttp:GroupMessage:1"],
+                        },
+                        {
+                            "id": 2,
+                            "retry_count": 1,
+                            "next_retry_at": 2000.0,
+                            "last_error_type": "refetch_miss",
+                            "last_error_code": "",
+                            "completed_qq_targets": [],
+                        },
+                    ]
+                },
+                "other": {
+                    "pending_queue": [
+                        {
+                            "id": 3,
+                            "retry_count": 2,
+                            "next_retry_at": 2000.0,
+                            "last_error_type": "timeout",
+                        }
+                    ]
+                },
+            }
+        },
+        save=MagicMock(),
+    )
+    forwarder.storage = storage
+
+    updated = forwarder.retry_pending_items("demo", 1)
+
+    assert updated == 1
+    item1 = storage.persistence["channels"]["demo"]["pending_queue"][0]
+    item2 = storage.persistence["channels"]["demo"]["pending_queue"][1]
+    item3 = storage.persistence["channels"]["other"]["pending_queue"][0]
+    assert item1["retry_count"] == 0
+    assert item1["next_retry_at"] == 0
+    assert item1["last_error_type"] == ""
+    assert item1["last_error_code"] == ""
+    assert item1["last_tg_target"] == "@tgdest"
+    assert item1["completed_qq_targets"] == ["aiocqhttp:GroupMessage:1"]
+    assert item2["retry_count"] == 1
+    assert item3["retry_count"] == 2
+    storage.save.assert_called_once()
+
+    storage.save.reset_mock()
+    assert forwarder.retry_pending_items("all", None) == 2
+    storage.save.assert_called_once()
+    assert item2["retry_count"] == 0
+    assert item3["retry_count"] == 0
+
+    storage.save.reset_mock()
+    assert forwarder.retry_pending_items("demo", "bad") == 0
+    storage.save.assert_not_called()
+
+
+def test_retry_pending_items_uses_storage_batch_when_available():
+    forwarder_module = load_forwarder_module()
+    forwarder = forwarder_module.Forwarder.__new__(forwarder_module.Forwarder)
+    events = []
+
+    @contextmanager
+    def batch_save():
+        events.append("enter")
+        try:
+            yield
+        finally:
+            events.append("exit")
+
+    def reset_pending_retry_backoff(channel, msg_ids):
+        events.append((channel, msg_ids))
+        return 1
+
+    storage = SimpleNamespace(
+        persistence={"channels": {"demo": {}, "other": {}}},
+        batch_save=batch_save,
+        reset_pending_retry_backoff=reset_pending_retry_backoff,
+    )
+    forwarder.storage = storage
+
+    assert forwarder.retry_pending_items("all", 9) == 2
+    assert events == [
+        "enter",
+        ("demo", [9]),
+        ("other", [9]),
+        "exit",
+    ]
+
+
+def test_remove_pending_item_fallback_and_missing_item():
+    forwarder_module = load_forwarder_module()
+    forwarder = forwarder_module.Forwarder.__new__(forwarder_module.Forwarder)
+    removed_calls = []
+
+    def remove_ids(channel_name, msg_ids):
+        removed_calls.append((channel_name, list(msg_ids)))
+
+    storage = SimpleNamespace(
+        persistence={
+            "channels": {
+                "demo": {"pending_queue": [{"id": 1}, {"id": 2}]},
+            }
+        },
+        remove_ids_from_pending=remove_ids,
+        save=MagicMock(),
+    )
+    forwarder.storage = storage
+
+    assert forwarder.remove_pending_item("@demo", 2) is True
+    assert removed_calls == [("demo", [2])]
+    assert forwarder.remove_pending_item("demo", 999) is False
+    assert forwarder.remove_pending_item("", 1) is False
+    assert forwarder.remove_pending_item("demo", "bad") is False
+    assert removed_calls == [("demo", [2])]
+
+
+def test_get_queue_items_snapshot_sorts_retrying_first_and_limits():
+    forwarder_module = load_forwarder_module()
+    forwarder = forwarder_module.Forwarder.__new__(forwarder_module.Forwarder)
+    pending = [
+        {
+            "channel": "demo",
+            "id": 1,
+            "time": 100.0,
+            "grouped_id": None,
+            "is_monitored": False,
+            "retry_count": 0,
+            "next_retry_at": 0,
+            "last_error_type": "",
+            "last_target_session": "",
+            "completed_qq_targets": [],
+        },
+        {
+            "channel": "demo",
+            "id": 2,
+            "time": 200.0,
+            "grouped_id": 7,
+            "is_monitored": True,
+            "retry_count": 2,
+            "next_retry_at": 1150.0,
+            "last_error_type": "timeout",
+            "last_target_session": "aiocqhttp:GroupMessage:1",
+            "completed_qq_targets": ["aiocqhttp:GroupMessage:2"],
+        },
+        {
+            "channel": "other",
+            "id": 3,
+            "time": 300.0,
+            "grouped_id": None,
+            "is_monitored": False,
+            "retry_count": 0,
+            "next_retry_at": 0,
+            "last_error_type": "",
+            "last_target_session": "",
+            "completed_qq_targets": [],
+        },
+        {
+            "channel": "other",
+            "id": 4,
+            "time": 400.0,
+            "grouped_id": None,
+            "is_monitored": False,
+            "retry_count": 0,
+            "next_retry_at": 0,
+            "last_error_type": "",
+            "last_target_session": "",
+            "completed_qq_targets": [],
+        },
+    ]
+    forwarder.storage = SimpleNamespace(get_all_pending=MagicMock(return_value=pending))
+
+    snapshot = forwarder.get_queue_items_snapshot(limit=3, now=1000.0)
+
+    assert snapshot["total"] == 4
+    assert snapshot["retrying_count"] == 1
+    assert [item["id"] for item in snapshot["items"]] == [2, 4, 3]
+    retrying = snapshot["items"][0]
+    assert retrying["retry_count"] == 2
+    assert retrying["retry_in_sec"] == 150.0
+    assert retrying["last_error_type"] == "timeout"
+    assert retrying["completed_qq_targets"] == ["aiocqhttp:GroupMessage:2"]
+
+
+@pytest.mark.asyncio
+async def test_send_test_message_delegates_to_qq_sender():
+    forwarder_module = load_forwarder_module()
+    forwarder = forwarder_module.Forwarder.__new__(forwarder_module.Forwarder)
+    expected = {
+        "target": "aiocqhttp:GroupMessage:1",
+        "message_ids": ["1"],
+        "text": "hi",
+    }
+    forwarder.qq_sender = SimpleNamespace(
+        send_test_message=AsyncMock(return_value=expected)
+    )
+
+    result = await forwarder.send_test_message("123", text="hi")
+
+    forwarder.qq_sender.send_test_message.assert_awaited_once_with("123", text="hi")
+    assert result == expected
+
+    forwarder.qq_sender = None
+    with pytest.raises(RuntimeError, match="QQ 发送器未初始化"):
+        await forwarder.send_test_message("123")

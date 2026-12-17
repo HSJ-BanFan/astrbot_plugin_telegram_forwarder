@@ -330,6 +330,36 @@ class Main(star.Star):
                 ["POST"],
                 "清空待发送队列",
             ),
+            (
+                "runtime/reset-circuit",
+                self.dashboard_runtime_reset_circuit,
+                ["POST"],
+                "重置 QQ 目标熔断",
+            ),
+            (
+                "runtime/retry-queue",
+                self.dashboard_runtime_retry_queue,
+                ["POST"],
+                "重试待发送队列",
+            ),
+            (
+                "runtime/remove-queue-item",
+                self.dashboard_runtime_remove_queue_item,
+                ["POST"],
+                "移除待发送消息",
+            ),
+            (
+                "runtime/dry-run",
+                self.dashboard_runtime_dry_run,
+                ["POST"],
+                "规则试跑预览",
+            ),
+            (
+                "runtime/test-send",
+                self.dashboard_runtime_test_send,
+                ["POST"],
+                "发送测试消息",
+            ),
         ]
         page_routes = [
             (
@@ -592,6 +622,36 @@ class Main(star.Star):
         payload = await self._dashboard_payload()
         return await self._dashboard_call(
             lambda: self._ensure_web_admin_server().runtime_clear_queue(payload)
+        )
+
+    async def dashboard_runtime_reset_circuit(self):
+        payload = await self._dashboard_payload()
+        return await self._dashboard_call(
+            lambda: self._ensure_web_admin_server().runtime_reset_circuit(payload)
+        )
+
+    async def dashboard_runtime_retry_queue(self):
+        payload = await self._dashboard_payload()
+        return await self._dashboard_call(
+            lambda: self._ensure_web_admin_server().runtime_retry_queue(payload)
+        )
+
+    async def dashboard_runtime_remove_queue_item(self):
+        payload = await self._dashboard_payload()
+        return await self._dashboard_call(
+            lambda: self._ensure_web_admin_server().runtime_remove_queue_item(payload)
+        )
+
+    async def dashboard_runtime_dry_run(self):
+        payload = await self._dashboard_payload()
+        return await self._dashboard_call(
+            lambda: self._ensure_web_admin_server().runtime_dry_run(payload)
+        )
+
+    async def dashboard_runtime_test_send(self):
+        payload = await self._dashboard_payload()
+        return await self._dashboard_call(
+            lambda: self._ensure_web_admin_server().runtime_test_send(payload)
         )
 
     def _start_web_admin_server(self) -> None:
@@ -1100,6 +1160,41 @@ async def login(self, event: AstrMessageEvent, args: str = ""):
 async def debug(self, event: AstrMessageEvent, action: str | None = None):
     """管理 QQ 发送诊断日志。"""
     async for result in self.command_handler.debug(event, action):
+        yield result
+
+
+@tg.command("resetcircuit")
+async def reset_circuit(self, event: AstrMessageEvent, target: str | None = None):
+    """重置 QQ 目标熔断状态。"""
+    async for result in self.command_handler.reset_circuit(event, target):
+        yield result
+
+
+@tg.command("retry")
+async def retry_pending(
+    self, event: AstrMessageEvent, args: str | None = None
+):
+    """重置待发送消息的重试退避。"""
+    full_text = event.message_str.strip()
+    cmd_text = (args or "").strip()
+    for prefix in ("/tg retry", "tg retry"):
+        if full_text.lower().startswith(prefix):
+            cmd_text = full_text[len(prefix) :].strip()
+            break
+    async for result in self.command_handler.retry_pending(event, cmd_text):
+        yield result
+
+
+@tg.command("dryrun")
+async def dry_run(self, event: AstrMessageEvent, args: str | None = None):
+    """只读试跑频道过滤与合并规则。"""
+    full_text = event.message_str.strip()
+    cmd_text = (args or "").strip()
+    for prefix in ("/tg dryrun", "tg dryrun"):
+        if full_text.lower().startswith(prefix):
+            cmd_text = full_text[len(prefix) :].strip()
+            break
+    async for result in self.command_handler.dry_run(event, cmd_text):
         yield result
 
 

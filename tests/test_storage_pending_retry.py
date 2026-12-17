@@ -7,6 +7,8 @@ from pathlib import Path
 from types import ModuleType
 from unittest.mock import MagicMock
 
+import pytest
+
 
 def _snapshot_modules(*names: str) -> dict[str, ModuleType | None]:
     return {name: sys.modules.get(name) for name in names}
@@ -490,5 +492,284 @@ def test_cleanup_expired_pending_skips_save_when_nothing_expires(monkeypatch):
         assert removed == frozenset()
         assert save_calls == []
         assert storage.get_all_pending()[0]["id"] == 11
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def test_batch_save_is_reentrant_and_writes_once(monkeypatch):
+    storage_module = load_storage_module()
+    tmp_dir = make_test_dir()
+    data_path = tmp_dir / "data.json"
+    try:
+        storage = storage_module.Storage(data_path)
+        storage.update_channel_id("demo", 11)
+        fsync_calls = []
+        original_fsync = storage_module.os.fsync
+
+        def record_fsync(fd):
+            fsync_calls.append(fd)
+            return original_fsync(fd)
+
+        monkeypatch.setattr(storage_module.os, "fsync", record_fsync)
+
+        with storage.batch_save():
+            storage.update_channel_id("demo", 22)
+            with storage.batch_save():
+                storage.add_batch_to_pending_queue(
+                    "demo", [{"id": 1, "time": 1.0}]
+                )
+                storage.update_last_id("demo", 99)
+
+            reloaded_inside = storage_module.Storage(data_path)
+            assert reloaded_inside.get_channel_name_by_id(11) == "demo"
+            assert reloaded_inside.get_all_pending() == []
+
+        assert len(fsync_calls) == 1
+        reloaded = storage_module.Storage(data_path)
+        assert reloaded.get_channel_name_by_id(22) == "demo"
+        assert reloaded.get_channel_name_by_id(11) is None
+        assert reloaded.get_channel_data("demo")["last_post_id"] == 99
+        assert reloaded.get_all_pending()[0]["id"] == 1
+        assert not data_path.with_name("data.json.tmp").exists()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def test_batch_save_flushes_dirty_state_on_exception():
+    storage_module = load_storage_module()
+    tmp_dir = make_test_dir()
+    data_path = tmp_dir / "data.json"
+    try:
+        storage = storage_module.Storage(data_path)
+        with pytest.raises(RuntimeError, match="boom"):
+            with storage.batch_save():
+                storage.update_last_id("demo", 42)
+                raise RuntimeError("boom")
+
+        reloaded = storage_module.Storage(data_path)
+        assert reloaded.get_channel_data("demo")["last_post_id"] == 42
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def test_channel_id_index_is_used_with_direct_mutation_fallback():
+    storage_module = load_storage_module()
+    tmp_dir = make_test_dir()
+    try:
+        storage = storage_module.Storage(tmp_dir / "data.json")
+        storage.update_channel_id("demo", 123)
+
+        class CountingChannels(dict):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.items_calls = 0
+
+            def items(self):
+                self.items_calls += 1
+                return super().items()
+
+        channels = CountingChannels(storage.persistence["channels"])
+        storage.persistence["channels"] = channels
+
+        assert storage.get_channel_name_by_id(123) == "demo"
+        assert channels.items_calls == 0
+
+        channels["direct"] = {"channel_id": 456}
+        assert storage.get_channel_name_by_id(456) == "direct"
+        assert channels.items_calls == 1
+        assert storage.get_channel_name_by_id(456) == "direct"
+        assert channels.items_calls == 1
+
+        channels["demo"]["channel_id"] = 789
+        assert storage.get_channel_name_by_id(789) == "demo"
+        assert channels.items_calls == 2
+        assert storage.get_channel_name_by_id(123) is None
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def test_empty_msg_ids_short_circuit_without_creating_channel(monkeypatch):
+    storage_module = load_storage_module()
+    tmp_dir = make_test_dir()
+    try:
+        storage = storage_module.Storage(tmp_dir / "data.json")
+        save_calls = []
+        monkeypatch.setattr(storage, "save", lambda: save_calls.append(1))
+
+        storage.remove_ids_from_pending("ghost", [])
+        storage.mark_pending_retry(
+            "ghost",
+            [],
+            error_type="timeout",
+            target_session="target",
+            base_delay=60,
+            max_delay=300,
+            attempted_at=1.0,
+        )
+        storage.clear_pending_retry("ghost", [])
+        storage.mark_pending_tg_forwarded("ghost", [], "tg-target")
+        storage.mark_pending_qq_targets_completed("ghost", [], ["qq-target"])
+        storage.clear_pending_qq_targets_completed("ghost", [])
+
+        assert save_calls == []
+        assert "ghost" not in storage.persistence["channels"]
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def test_reset_pending_retry_backoff_preserves_partial_delivery_progress():
+    storage_module = load_storage_module()
+    tmp_dir = make_test_dir()
+    data_path = tmp_dir / "data.json"
+    try:
+        storage = storage_module.Storage(data_path)
+        storage.add_batch_to_pending_queue(
+            "demo",
+            [
+                {
+                    "id": 1,
+                    "time": 100.0,
+                    "grouped_id": None,
+                    "is_cold_start": False,
+                    "is_monitored": False,
+                },
+                {
+                    "id": 2,
+                    "time": 200.0,
+                    "grouped_id": None,
+                    "is_cold_start": False,
+                    "is_monitored": False,
+                },
+            ],
+        )
+        storage.mark_pending_retry(
+            "demo",
+            [1],
+            error_type="timeout",
+            target_session="qq:GroupMessage:1",
+            base_delay=60,
+            max_delay=300,
+            attempted_at=1000.0,
+        )
+        storage.mark_pending_tg_forwarded("demo", [1], "@tg_target")
+        storage.mark_pending_qq_targets_completed(
+            "demo", [1], ["aiocqhttp:GroupMessage:111"]
+        )
+        storage.mark_pending_retry(
+            "demo",
+            [2],
+            error_type="sendmsg_confirmation_timeout",
+            target_session="qq:GroupMessage:2",
+            base_delay=60,
+            max_delay=300,
+            attempted_at=1000.0,
+        )
+
+        updated = storage.reset_pending_retry_backoff("demo", [1])
+
+        assert updated == 1
+        items = {item["id"]: item for item in storage.get_all_pending()}
+        assert items[1]["retry_count"] == 0
+        assert items[1]["next_retry_at"] == 0
+        assert items[1]["last_error_type"] == ""
+        assert items[1]["last_error_code"] == ""
+        # Partial delivery progress must survive a retry-backoff reset.
+        assert items[1]["last_tg_target"] == "@tg_target"
+        assert items[1]["completed_qq_targets"] == ["aiocqhttp:GroupMessage:111"]
+        assert items[2]["retry_count"] == 1
+        assert items[2]["last_error_type"] == "sendmsg_confirmation_timeout"
+
+        reloaded = storage_module.Storage(data_path)
+        reloaded_items = {item["id"]: item for item in reloaded.get_all_pending()}
+        assert reloaded_items[1]["completed_qq_targets"] == [
+            "aiocqhttp:GroupMessage:111"
+        ]
+        assert reloaded_items[1]["last_tg_target"] == "@tg_target"
+        assert reloaded_items[1]["retry_count"] == 0
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def test_reset_pending_retry_backoff_all_items_and_empty_ids():
+    storage_module = load_storage_module()
+    tmp_dir = make_test_dir()
+    try:
+        storage = storage_module.Storage(tmp_dir / "data.json")
+        storage.add_batch_to_pending_queue(
+            "demo",
+            [
+                {
+                    "id": 11,
+                    "time": 100.0,
+                    "grouped_id": None,
+                    "is_cold_start": False,
+                    "is_monitored": False,
+                },
+                {
+                    "id": 12,
+                    "time": 200.0,
+                    "grouped_id": None,
+                    "is_cold_start": False,
+                    "is_monitored": False,
+                },
+            ],
+        )
+        storage.mark_pending_retry(
+            "demo",
+            [11, 12],
+            error_type="timeout",
+            target_session="qq:GroupMessage:1",
+            base_delay=60,
+            max_delay=300,
+            attempted_at=1000.0,
+        )
+        storage.mark_pending_qq_targets_completed(
+            "demo", [11], ["aiocqhttp:GroupMessage:111"]
+        )
+
+        assert storage.reset_pending_retry_backoff("demo", []) == 0
+        assert storage.reset_pending_retry_backoff("missing", None) == 0
+        assert storage.reset_pending_retry_backoff("demo", None) == 2
+        items = {item["id"]: item for item in storage.get_all_pending()}
+        assert all(item["retry_count"] == 0 for item in items.values())
+        assert all(item["next_retry_at"] == 0 for item in items.values())
+        assert items[11]["completed_qq_targets"] == ["aiocqhttp:GroupMessage:111"]
+        assert storage.reset_pending_retry_backoff("demo", None) == 0
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def test_remove_pending_item_removes_only_targeted_item():
+    storage_module = load_storage_module()
+    tmp_dir = make_test_dir()
+    try:
+        storage = storage_module.Storage(tmp_dir / "data.json")
+        storage.add_batch_to_pending_queue(
+            "demo",
+            [
+                {
+                    "id": 21,
+                    "time": 100.0,
+                    "grouped_id": None,
+                    "is_cold_start": False,
+                    "is_monitored": False,
+                },
+                {
+                    "id": 22,
+                    "time": 200.0,
+                    "grouped_id": None,
+                    "is_cold_start": False,
+                    "is_monitored": False,
+                },
+            ],
+        )
+
+        assert storage.remove_pending_item("demo", 999) is False
+        assert storage.remove_pending_item("missing", 21) is False
+        assert storage.remove_pending_item("demo", 21) is True
+        assert storage.remove_pending_item("demo", 21) is False
+
+        remaining = [item["id"] for item in storage.get_all_pending()]
+        assert remaining == [22]
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
