@@ -1932,6 +1932,28 @@ async def test_runtime_remove_queue_item_validates_and_removes(web_admin):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("bad_msg_id", [7.9, 7.0, "7.9", True, False])
+@pytest.mark.parametrize(
+    ("handler_name", "forwarder_attr"),
+    [
+        ("runtime_retry_queue", "retry_pending_items"),
+        ("runtime_remove_queue_item", "remove_pending_item"),
+    ],
+)
+async def test_runtime_queue_handlers_reject_non_integer_msg_id(
+    web_admin, handler_name, forwarder_attr, bad_msg_id
+):
+    action = MagicMock(return_value=1)
+    web_admin.plugin.forwarder = SimpleNamespace(**{forwarder_attr: action})
+    handler = getattr(web_admin.server, handler_name)
+
+    with pytest.raises(web_admin.module.WebAdminError):
+        await handler({"channel": "demo", "msg_id": bad_msg_id})
+
+    action.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_runtime_dry_run_clamps_limit_and_validates_channel(web_admin):
     dry_run = AsyncMock(
         return_value={
@@ -2056,6 +2078,31 @@ def test_followup_runtime_routes_work_through_flask(web_admin):
     )
     assert bad.status_code == 400
     assert bad.get_json()["ok"] is False
+
+
+@pytest.mark.parametrize(
+    ("path", "forwarder_attr"),
+    [
+        ("/api/runtime/retry-queue", "retry_pending_items"),
+        ("/api/runtime/remove-queue-item", "remove_pending_item"),
+    ],
+)
+def test_runtime_queue_routes_reject_decimal_msg_id(
+    web_admin, path, forwarder_attr
+):
+    action = MagicMock(return_value=1)
+    web_admin.plugin.forwarder = SimpleNamespace(**{forwarder_attr: action})
+    client = web_admin.server.app.test_client()
+
+    response = client.post(
+        path,
+        headers={"X-Admin-Token": "secret-token"},
+        json={"channel": "demo", "msg_id": 7.9},
+    )
+
+    assert response.status_code == 400
+    assert response.get_json()["ok"] is False
+    action.assert_not_called()
 
 
 def test_main_registers_followup_dashboard_and_command_routes():

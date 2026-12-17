@@ -2379,7 +2379,7 @@ class WebAdminServer:
 
     @staticmethod
     def _parse_required_positive_int(value: Any, field_name: str) -> int:
-        if isinstance(value, bool):
+        if isinstance(value, bool) or not isinstance(value, (int, str)):
             raise WebAdminError(f"{field_name} 必须是正整数。")
         try:
             parsed = int(value)
