@@ -222,8 +222,9 @@ class KeywordNextNMerge(MergeRule):
     @staticmethod
     def _positive_int(value, fallback: int) -> int:
         try:
+            # JSON 的 Infinity/NaN 字面量会解析成非有限浮点数，int(inf) 抛 OverflowError。
             parsed = int(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             parsed = fallback
         return max(1, parsed)
 
