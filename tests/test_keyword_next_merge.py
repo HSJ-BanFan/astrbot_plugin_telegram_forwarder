@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -133,6 +134,20 @@ def test_keyword_next_precompiles_keywords_and_regex(monkeypatch):
         FakeMessage(2, "alert\nsecond line", base_time)
     )
     assert not rule._is_trigger_message(FakeMessage(3, "restart", base_time))
+
+
+def test_keyword_next_non_finite_numeric_config_falls_back_to_defaults():
+    mod = load_keyword_next_module()
+    configs = (
+        json.loads('{"next_count": Infinity}'),
+        json.loads('{"time_window_seconds": Infinity}'),
+        json.loads('{"next_count": -Infinity, "time_window_seconds": NaN}'),
+    )
+
+    for config in configs:
+        rule = mod.KeywordNextNMerge(config)
+        assert rule.next_count == 2, config
+        assert rule.time_window_seconds == 60, config
 
 
 def test_keyword_next_invalid_trigger_regex_logs_once_at_init():
