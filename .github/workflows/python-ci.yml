@@ -48,6 +48,16 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
 
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: "22"
+
+      - name: Create isolated Python environment
+        run: |
+          python -m venv "$RUNNER_TEMP/offline-venv"
+          echo "$RUNNER_TEMP/offline-venv/bin" >> "$GITHUB_PATH"
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -59,3 +69,10 @@ jobs:
 
       - name: Run tests
         run: pytest -q
+
+      - name: Run offline verifier
+        run: python .agents/skills/verify-telegram-forwarder/scripts/verify.py --offline --out "$RUNNER_TEMP/offline-verifier"
+
+      - name: Run standalone mock WebAdmin self-test
+        if: matrix.python-version == '3.12'
+        run: python .agents/skills/verify-telegram-forwarder/scripts/launch_mock_web.py --data-dir "$RUNNER_TEMP/mock-web-data" --self-test --out "$RUNNER_TEMP/mock-web-report"
