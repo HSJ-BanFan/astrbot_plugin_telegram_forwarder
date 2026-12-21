@@ -43,7 +43,7 @@ pytest -q
 python scripts/check_docs.py
 ```
 
-[Python CI](.github/workflows/python-ci.yml) 在 Python 3.11 和 3.12 上安装依赖、编译源码并执行 `pytest -q`，另有 Python 3.12 的文档检查 job。文档检查仅使用标准库，无依赖安装。CI 不执行类型检查、Ruff 或覆盖率门禁。测试数量和覆盖率以当次输出为准。
+[Python CI](.github/workflows/python-ci.yml) 在 Ubuntu 的 Python 3.11 和 3.12 上安装依赖、编译源码并执行 `pytest -q`。独立 Windows job 使用 Python 3.12 隔离虚拟环境和 Node 22，执行 `verify.py --offline` 与 `launch_mock_web.py --self-test`，覆盖完整测试、一方 JS 语法和 mock WebAdmin 检查。完整验证器不接受跳过测试，因此在 Windows 上执行四个 junction 回归用例；checkout 获取完整 Git 引用供验证器读取 `origin/main`。虚拟环境与离线报告放在 runner 临时目录，报告作为 CI 产物上传，验证失败会阻断 job。另有 Python 3.12 的文档检查 job，仅使用标准库，无依赖安装。CI 不执行类型检查、Ruff 或覆盖率门禁。测试数量和覆盖率以当次输出为准。
 
 前端修改只写入 `web/` 或 `scripts/dashboard_overrides/`，随后运行：
 
